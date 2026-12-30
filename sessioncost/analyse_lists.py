@@ -8,7 +8,7 @@ import re
 from . import prices as pricemod
 from .model import Call, Session, Usage
 
-from .analyse_calls import Pricer, tok
+from .analyse_calls import Pricer, _hide_keys, tok
 
 
 DID = [("read", "read", "reads"), ("write", "file written", "files written"), ("edit", "edit", "edits"),
@@ -31,7 +31,7 @@ def agents(s: Session, by_obj: dict, total_usd: float) -> list[dict]:
         did = [f"{kinds[k]} {one if kinds[k] == 1 else many}"
                for k, one, many in sorted((d for d in DID if kinds.get(d[0])), key=lambda d: -kinds[d[0]])]
         usd = sum(by_obj[id(c)]["usd"] for c in calls)
-        return {"name": name, "why": why, "kind": kind, "calls": len(calls),
+        return {"name": _hide_keys(name), "why": _hide_keys(why), "kind": kind, "calls": len(calls),
                 "sent": sum(c.usage.context for c in calls), "output": sum(c.usage.output for c in calls),
                 "usd": usd, "share": usd / total_usd if total_usd else 0.0,
                 "turns": sorted({c.turn for c in calls}), "did": did[:4], "fixes": fixes_of.get(agent, [])}
@@ -43,7 +43,7 @@ def agents(s: Session, by_obj: dict, total_usd: float) -> list[dict]:
         why = (f"started by the helper “{h.parent}” in turn {h.turn}" if h.parent else f"started in turn {h.turn}") + (
             f", woken again in turn{'s' if len(woke) > 1 else ''} {', '.join(map(str, woke))}" if woke else "")
         out.append(dict(row(h.description or h.id, why, "reviewer" if h.agent_type == "reviewer" else "helper",
-                            h.calls, agent), parent=h.parent))
+                            h.calls, agent), parent=_hide_keys(h.parent)))
     names = {h.description for h in s.helpers}
     for c in s.calls:                    # asked for, but never ran: no calls of its own to show
         for a in c.actions:

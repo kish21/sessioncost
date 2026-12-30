@@ -7,14 +7,14 @@ from datetime import datetime
 
 from . import prices as pricemod
 from .model import Call
-from .risks import _SECRET_VALUE
+from .redact import shown
 from . import guard as guardmod
 
 
 
 def _hide_keys(text: str) -> str:
-    """A step's words as the report shows them: any API key or token in a command (sk-..., ghp_..., AKIA...) hidden."""
-    return _SECRET_VALUE.sub("[secret hidden]", text or "")
+    """Any words as the report shows and saves them: keys, tokens, passwords and cookies hidden (redact.py)."""
+    return shown(text) if text else ""
 
 
 def guard_summary(session_id: str) -> dict | None:
@@ -35,6 +35,8 @@ def guard_summary(session_id: str) -> dict | None:
     return {"intact": intact, "status": v["status"], "lines": len(entries), "steps": steps,
             "injections": sum(1 for e in entries if e.get("event") == "injection" and e.get("at") != "start"),
             "loaded": [w for e in entries if e.get("event") == "injection" and e.get("at") == "start" for w in e.get("where") or []],
+            "messages_stopped": sum(1 for e in entries if e.get("event") == "prompt_blocked"),   # a key in your own message
+            "messages_pointed_out": sum(1 for e in entries if e.get("event") == "prompt_maybe_key"),   # probably a key: sent
             "keys_seen": sum(1 for e in entries if e.get("event") == "key_seen"),
             "strict": any(e.get("strict") for e in entries if e.get("event") == "start"),
             "inventory": {k: inv.get(k) for k in ("items", "first", "new", "changed", "removed") if k in inv} if inv else None,
@@ -109,15 +111,23 @@ class Pricer:
         self.pricing_used: list[str] = []
         self.pricing_contexts: list[dict] = []
 
-    def rates(self, c: Call) -> dict:
+    def _where(self, c: Call) -> dict:
         when = c.ts_first or c.ts_last                      # the price of the call's own day (a vendor's dated change)
-        day = when.date().isoformat() if when else datetime.now().date().isoformat()
-        r, checked, _, info = pricemod.call_rates(
-            c.model, self.prices, day=day, prompt_tokens=c.usage.context,
-            provider=c.provider or self.session_provider,
-            tier=c.service_tier or self.session_tier,
-            region=c.region or self.session_region,
-        )
+        return dict(day=when.date().isoformat() if when else datetime.now().date().isoformat(), prompt_tokens=c.usage.context,
+                    provider=c.provider or self.session_provider, tier=c.service_tier or self.session_tier,
+                    region=c.region or self.session_region)
+
+    def total_on(self, c: Call, model: str) -> float:
+        """What this call would have cost on another model: same day, provider and region. Fast mode is left out for a
+        Claude model: the cheaper ones have none."""
+        at = self._where(c)
+        own = pricemod.resolve_context(c.model, self.prices, provider=at["provider"], tier=at["tier"], region=at["region"])
+        tier = "standard" if own["tier"] == "fast" and model.startswith("claude") else own["tier"]
+        r, *_ = pricemod.call_rates(model, self.prices, **{**at, "provider": own["provider"], "tier": tier, "region": own["region"]})
+        return sum(pricemod.cost(c.usage, r).values())
+
+    def rates(self, c: Call) -> dict:
+        r, checked, _, info = pricemod.call_rates(c.model, self.prices, **self._where(c))
         if not checked:
             self.unchecked.add(c.model or "unknown model")
         label = info.get("label") or ""

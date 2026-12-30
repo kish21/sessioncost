@@ -12,6 +12,8 @@ def _varint(b: bytes, i: int) -> tuple[int, int]:
         s += 7
         if x < 0x80:
             return r, i
+        if s >= 70:                           # a number has 10 bytes at most: this is no message
+            raise IndexError("number too long")
 
 
 def fields(b: bytes | None) -> dict[int, list]:

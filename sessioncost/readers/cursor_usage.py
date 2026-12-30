@@ -128,12 +128,13 @@ def apply_usage_csv(s: Session, rows: list[dict], slack_s: float = 60.0) -> int:
             if r["cost"] is not None:
                 cost += r["cost"]
                 have_cost = True
-        if mine[0]["model"]:
-            for c in t.calls:
-                c.model = mine[0]["model"]
         # the export has no chat or helper id: a helper working in this turn is in these rows too, so the turn's
         # exact tokens are shared with its helpers rather than added on top of their estimates
-        _spread(t.calls + [c for h in s.helpers for c in h.calls if c.turn == t.n], tot)
+        helping = [c for h in s.helpers for c in h.calls if c.turn == t.n]
+        if names := [r["model"] for r in mine if r["model"]]:
+            for c in t.calls + [c for c in helping if c.model not in names]:     # a helper on another listed model keeps it
+                c.model = names[0]
+        _spread(t.calls + helping, tot)
     if used:
         s.tokens_exact = len(owner) == len(spans)      # every turn got its exact numbers
         s.notes = [n for n in s.notes if not n.startswith("Cursor does not keep token counts")]
@@ -162,4 +163,5 @@ def _spread(calls: list[Call], tot: dict) -> None:
     writes, plains, reads = share(ctx, tot["write"]), share(ctx, tot["plain"]), share(ctx, tot["cache_read"])
     for c, w, p, r, o in zip(calls, writes, plains, reads, share(outs, tot["output"])):
         think = min(c.usage.thinking or 0, o)
-        c.usage = Usage(fresh_input=p, cache_write_5m=w, cache_read=r, output=o, thinking=think)
+        c.usage = Usage(fresh_input=p, cache_write_5m=w, cache_read=r, output=o, thinking=think,
+                        write_split_known=not w)         # the export does not say 5 minutes or 1 hour

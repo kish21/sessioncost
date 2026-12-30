@@ -73,6 +73,8 @@ def answer_summary(a: dict) -> dict:
             usage_part = f"This chat used under 1% of your {_tok(limit)} limit ({_tok(sent)} tokens, {cost_str})"
     else:
         usage_part = f"This chat sent {_tok(sent)} tokens ({cost_str})"
+    if int(a.get("kept_out") or 0) >= 1_000:
+        usage_part += f"; tips kept about {_tok(int(a['kept_out']))} more out of it"
 
     fixes = sorted(
         a.get("fixes") or [],
@@ -86,9 +88,9 @@ def answer_summary(a: dict) -> dict:
         top_usd = float(top.get("saving_usd") or 0)
         save_bits = f"~{_tok(top_tok)} tokens, {_usd(top_usd)}" if top_tok > 0 else f"~{_usd(top_usd)}"
         if len(fixes) == 1:
-            fix_part = f"1 fix ({top_title}) would save {save_bits}."
+            fix_part = f"1 fix ({top_title}) would save an estimated {save_bits}."
         else:
-            fix_part = f"{len(fixes)} fixes found — {top_title} would save the most ({save_bits})."
+            fix_part = f"{len(fixes)} fixes found — {top_title} would save the most (estimated {save_bits})."
         cost_target = "#secFixes"
         cost_cta = "See fixes ↓"
     else:
@@ -106,6 +108,8 @@ def answer_summary(a: dict) -> dict:
         blocked = int(guard.get("blocked") or 0)
         asked = int(guard.get("asked") or 0)
         keys_seen = int(guard.get("keys_seen") or 0)
+        messages = int(guard.get("messages_stopped") or 0)
+        maybe = int(guard.get("messages_pointed_out") or 0)
         injections = int(guard.get("injections") or 0) + len(guard.get("loaded") or [])
         checked = int(guard.get("checked") or 0)
         intact = guard.get("intact", True)
@@ -114,6 +118,10 @@ def answer_summary(a: dict) -> dict:
             parts.append(f"stopped {_plural(blocked, 'risky step')}")
         if asked:
             parts.append(f"asked you before {_plural(asked, 'step')}")
+        if messages:
+            parts.append(f"stopped {_plural(messages, 'message')} with a key in it")
+        if maybe:
+            parts.append(f"pointed out {_plural(maybe, 'message')} that may hold a key")
         if keys_seen:
             parts.append(f"flagged {_plural(keys_seen, 'key')} in output")
         if injections:

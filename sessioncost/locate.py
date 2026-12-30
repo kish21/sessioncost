@@ -11,7 +11,7 @@ file's `session_meta` row. Helper threads (a parent thread id, or a `subagent` s
 session, never listed on their own.
 
 Antigravity keeps one SQLite file per conversation under ~/.gemini/antigravity/conversations (older builds:
-~/.gemini/antigravity-ide/conversations; or $ANTIGRAVITY_HOME/conversations); the project is the workspace stored
+~/.gemini/antigravity-ide/conversations; the command-line version: ~/.gemini/antigravity-cli/conversations; or $ANTIGRAVITY_HOME/conversations); the project is the workspace stored
 inside it.
 
 Cursor keeps every chat in one SQLite file (see readers/cursor.py for where); a chat stands in for a session file
@@ -267,8 +267,8 @@ def antigravity_home() -> Path:
 
 def antigravity_sessions(project: str | Path | None = None,
                          home: Path | None = None) -> list[tuple[datetime | None, Path]]:
-    """Antigravity conversations whose workspace is the project, with the time of their last step. Both the current
-    folder and the older one are read; a conversation in both counts once (the newer copy). Helper conversations
+    """Antigravity conversations whose workspace is the project, with the time of their last step. The current
+    folder, the older one and the command-line version's are read; a conversation in two counts once (the newer copy). Helper conversations
     (nothing typed by you) are read with the conversation that started them, never listed on their own."""
     from .readers.antigravity import _ts, antigravity_homes, connect, is_helper, workspace
     want = project or os.getcwd()

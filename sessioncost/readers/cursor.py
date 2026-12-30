@@ -66,6 +66,9 @@ class CursorChat:
     def name(self) -> str:
         return f"cursor-{self.id}"
 
+    def is_file(self) -> bool:
+        return self.db.is_file()
+
     def __str__(self) -> str:
         return f"{self.db}#{self.id}"
 
@@ -183,7 +186,7 @@ class _Builder:
                                     result_chars=size, is_error=t.get("status") == "error", ts=when,
                                     result_hash=fp, result_guessed=guessed, result_flags=text_flags(result)))
             out += len(raw)
-            self.history += len(result)
+            self.history += size                  # a read of which only the line count is kept was sent in full
             self.cur_group = group or self.cur_group
             self.last_was_tool = True
         self.sizes[-1]["out"] += out
@@ -313,6 +316,7 @@ class CursorReader:
                 raise ValueError(f"no Cursor chat {chat.id} in {chat.db}")
             d, borrowed = _with_setup(con, d)
             s, b = self._chat(con, d, "main")
+            s.source = str(chat)              # the database it was read from, which may not be this computer's own
             if borrowed:
                 s.notes.append("Cursor had not yet saved how big this chat's setup (Step 0) is, so Step 0 is taken "
                                f"from your latest Cursor chat that has it (“{short(borrowed, 60)}”). "

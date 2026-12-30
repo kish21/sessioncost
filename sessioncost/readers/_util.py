@@ -17,7 +17,7 @@ def clean_cmd(cmd: str, cwd: str = "", n: int = 80) -> str:
     """A command as a person would say it: its first line, a leading `cd <folder> &&` dropped, programs by name
     (python, not C:/Users/me/AppData/.../python.exe), paths inside the project relative to it and the home folder
     as ~/. Cut at a word, at most n characters."""
-    lines = [x for x in str(cmd or "").splitlines() if x.strip()]
+    lines = [x[:1500] for x in str(cmd or "")[:40_000].splitlines() if x.strip()]      # only the start is shown
     s = re.sub(r"\s+", " ", _CD.sub("", lines[0]) if lines else "").strip()
     s = re.sub(r"^&\s+", "", s)                       # PowerShell's call operator before a quoted program
     s = _EXE.sub(lambda m: next(g for g in m.groups() if g).lower(), s)

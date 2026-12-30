@@ -27,7 +27,7 @@ untrusted content (addresses_agent).
 from __future__ import annotations
 
 import hashlib
-import re
+from . import lazy_re as re
 
 HEAD, TAIL = 400, 300
 

@@ -16,16 +16,20 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, locate, readers, rules
+from . import __version__, copied_calls, locate, readers, rules
 from .analyse import analyse
+from .fixes.unused_tools import settle
 
-CACHE_SCHEMA = 1
+CACHE_SCHEMA = 4             # 3: the id of each call, for forked chats; 4: no small unused servers (both 2026-12-29)
 MAX_ENTRIES = 5000
+SAVE_EVERY_S = 10.0          # a first run over hundreds of chats takes minutes: one that is stopped keeps what it read
+AGENT_EVERY_S = 60.0         # how far it is: at every save in a terminal, once a minute where an agent reads it (its words cost tokens)
 _GIT_COMMIT_RE = re.compile(r"(?:^|[;&|\n]\s*)git\s+(?:-[Cc]\s+\S+\s+)*commit\b")
 
 
@@ -38,34 +42,38 @@ def cache_path() -> Path:
 
 
 def prices_fingerprint(prices: dict | None) -> str:
-    """Stable short hash of pricing inputs so price/provider/tier/region changes invalidate cached USD."""
+    """Stable short hash of everything in the price table but its notes, so any change that can move a cost (a price, a
+    provider, a tier, a region, a modifier) makes the saved costs count as old."""
     if not isinstance(prices, dict):
         return "default"
-    payload = {
-        "models": prices.get("models") or {},
-        "provider": prices.get("provider") or "",
-        "tier": prices.get("tier") or "",
-        "region": prices.get("region") or "",
-        "checked": prices.get("checked") or "",
-        "own": prices.get("own") or [],
-    }
+    payload = {k: v for k, v in prices.items() if k not in ("_read_me", "source")}
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _changed(p: Path) -> tuple[int, int]:
+    """(time, size) of a file, a database's newest changes included: they wait in a -wal file beside it."""
+    st = p.stat()
+    when, size = int(st.st_mtime_ns), int(st.st_size)
+    if p.suffix in (".db", ".vscdb"):
+        try:
+            wal = p.with_name(p.name + "-wal").stat()
+            when, size = max(when, int(wal.st_mtime_ns)), size + int(wal.st_size)
+        except OSError:
+            pass
+    return when, size
 
 
 def session_file_key(path: Any) -> tuple[str, int, int] | None:
     """Return `(cache_key, mtime_ns, size)` for a session path, or None if not stat-able."""
     try:
         if isinstance(path, Path):
-            p = path
-            st = p.stat()
-            return (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+            return (str(path.resolve()), *_changed(path))
         # CursorChat(db: Path, id: str)
         db = getattr(path, "db", None)
         cid = getattr(path, "id", None)
         if isinstance(db, Path) and cid:
-            st = db.stat()
-            return (f"cursor:{db.resolve()}#{cid}", int(st.st_mtime_ns), int(st.st_size))
+            return (f"cursor:{db.resolve()}#{cid}", *_changed(db))
     except OSError:
         return None
     return None
@@ -76,6 +84,10 @@ def _tool_and_commit_counts(s: Any) -> tuple[int, int]:
     calls = [c for t in getattr(s, "turns", ()) for c in getattr(t, "calls", ())]
     for h in getattr(s, "helpers", ()):
         calls.extend(getattr(h, "calls", ()))
+    return _count(calls)
+
+
+def _count(calls: list) -> tuple[int, int]:
     tools = 0
     commits = 0
     for c in calls:
@@ -157,6 +169,7 @@ def build_summary(s: Any, a: dict, path: Any, mode: str) -> dict:
             "tokens_exact": bool(money.get("tokens_exact", True)),
         },
         "by_model": _compact_by_model(a, primary_model, calls_n, sent, output, usd),
+        "ids": copied_calls.rows(s, a.get("calls") or [], _count),
     }
 
     if mode == "full":
@@ -193,6 +206,10 @@ class SummaryCache:
         self._rules_memo: dict[tuple[str, str], dict] = {}
         self.hits = 0
         self.misses = 0
+        self._saved_at = time.monotonic()
+        self._told = False
+        self.of = 0                           # how many chats this run reads, when the caller knows: for the progress line
+        self._said_at = float("-inf")
         self._load()
 
     def _load(self) -> None:
@@ -216,6 +233,36 @@ class SummaryCache:
             except Exception:
                 self._rules_memo[key] = {}
         return self._rules_memo[key]
+
+    def read_all(self, found: list[tuple], prices: dict, *, mode: str = "full", engines: list | None = None) -> tuple[list[tuple], int]:
+        """([(stamp, path, summary)] of the chats that can be read, how many cannot). A model call that is in two chats,
+        because one is a fork of the other, counts in one of them."""
+        out, skipped, self.of = [], 0, len(found)
+        for stamp, path in found:
+            try:
+                out.append((stamp, path, self.get_or_analyse(path, prices, mode=mode, engines=engines)))
+            except Exception:
+                skipped += 1
+        return copied_calls.count_once(out + self._first_chats(out, prices, mode, engines))[:len(out)], skipped
+
+    def _first_chats(self, chats: list[tuple], prices: dict, mode: str, engines: list | None) -> list[tuple]:
+        """The chats that forks among these started from and that are not among them (ended before the week that is
+        shown): read too, so that their calls are not counted as the fork's. A fork's log carries the first chat's id."""
+        have, more, todo = {str(p) for _, p, _ in chats}, [], list(chats)
+        while todo:
+            _, path, a = todo.pop()
+            if a["meta"]["agent"] not in copied_calls.COPIES or a["meta"]["session_id"] == Path(path).stem:
+                continue
+            first = Path(path).with_name(Path(str(a["meta"]["session_id"])).name + ".jsonl")
+            if str(first) in have or not first.is_file():
+                continue
+            have.add(str(first))
+            try:
+                more.append((None, first, self.get_or_analyse(first, prices, mode=mode, engines=engines)))
+            except Exception:
+                continue
+            todo.append(more[-1])
+        return more
 
     def get_or_analyse(
         self,
@@ -255,6 +302,8 @@ class SummaryCache:
         s = readers.read(path)
         run_engines = [] if mode == "totals" else engines
         a = analyse(s, prices, engines=run_engines)
+        if mode == "full":
+            settle(a, None)                   # as in the report: a server that costs little per call is not a waste
         summary = build_summary(s, a, path, mode)
 
         if finfo is not None:
@@ -268,6 +317,7 @@ class SummaryCache:
                 "summary": summary,
             }
             self._dirty = True
+            self._keep_progress()
 
         if mode == "full":
             out = dict(summary)
@@ -278,6 +328,20 @@ class SummaryCache:
             out["meta"] = meta
             return out
         return summary
+
+    def _keep_progress(self) -> None:
+        now = time.monotonic()
+        if now - self._saved_at < SAVE_EVERY_S:
+            return
+        self.save()
+        self._saved_at = time.monotonic()
+        if not self._told:                    # on stderr, so --json and --csv stay clean
+            self._told = True
+            print("SessionCost: reading your chats for the first time; this can take a few minutes. If it is stopped, "
+                  "run it again: it goes on from here.", file=sys.stderr, flush=True)
+        if self.of and (sys.stderr.isatty() or self._saved_at - self._said_at >= AGENT_EVERY_S):
+            self._said_at = self._saved_at
+            print(f"SessionCost: {self.hits + self.misses} of {self.of} chats read", file=sys.stderr, flush=True)
 
     def save(self) -> None:
         """Atomically persist updated cache entries to disk if anything changed."""

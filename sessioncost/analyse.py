@@ -19,6 +19,7 @@ from .model import Call, Session
 from .readers._util import clean_cmd
 from .risks import ALLOW_FILE, NEVER, SEVERITY, WATCH, read_allow
 from . import guard as guardmod
+from .guard_waste import kept
 from .analyse_calls import (CATEGORIES, CLASS_LABELS, SAID, Pricer, _hide_keys, call_label, category,  # noqa: F401
                             checked_day, guard_summary, hhmm, iso, money_label, secs, sent_parts, split_exact, tok,
                             written_parts)
@@ -46,7 +47,7 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
     if first is not None:
         t0 = next((t for t in s.turns if first in t.calls), None)
         said = sum(tok(e.chars) for e in (t0.events if t0 else [])
-                   if e.kind in SAID and (e.ts is None or first.ts_first is None or e.ts <= first.ts_first))
+                   if e.kind in (*SAID, "image") and (e.ts is None or first.ts_first is None or e.ts <= first.ts_first))
         setup_tokens = max(first.usage.context - said, 0)     # measured; the text estimate only splits it
     first_id = main_calls[0].msg_id if main_calls else None
     # the agent checking its own commands before they run (Codex): its own line, not "helpers"
@@ -82,7 +83,7 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
                          **({"allowed": a.allowed} if a.allowed else {}),
                          **({"after": list(a.chain_from)} if a.chain_from else {}),
                          # the whole command or path (a reviewer reads all of it), key-shaped values hidden
-                         **({"where": _hide_keys(clean_cmd(a.target.replace("\n", " · "), s.cwd, 300))}
+                         **({"where": clean_cmd(_hide_keys(a.target).replace("\n", " · "), s.cwd, 300)}
                             if a.target else {})} for a in c.actions],
             "usage": {"input": c.usage.fresh_input, "cache_write_5m": c.usage.cache_write_5m,
                       "cache_write_1h": c.usage.cache_write_1h, "cache_read": c.usage.cache_read,
@@ -115,7 +116,7 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
                                 and prev.ts_last < e.ts <= c.ts_first)
                 if keep:
                     said = e.kind in SAID
-                    items.append({"what": e.label + (f": “{e.text}”" if said else ""),
+                    items.append({"what": _hide_keys(e.label + (f": “{e.text}”" if said else "")),
                                   "tokens": tok(e.chars)})
             by_obj[id(c)]["new_items"] = [x for x in items if x["tokens"]]
             prev = c
@@ -138,7 +139,7 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
         minutes = max(0.0, secs(start, end) - q) / 60
         tc = [by_obj[id(c)] for c in t.calls]
         turn_rows.append({
-            "n": t.n, "kind": t.kind, "text": plain(t.text), "time": hhmm(start), "ts": iso(start),
+            "n": t.n, "kind": t.kind, "text": plain(_hide_keys(t.text)), "time": hhmm(start), "ts": iso(start),
             "waited_min": round(t.waited_s / 60, 1), "question_wait_min": round(q / 60, 1),
             "minutes": round(minutes, 1),
             "usd": sum(d["usd"] for d in tc),
@@ -148,7 +149,7 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
             "helper_sent": sum(by_obj[id(c)]["sent"]["tokens"] for c in s.helper_calls if c.turn == t.n),
             "calls": [calls.index(d) for d in tc],
             "mix": {k: sum(d["mix"][k] for d in tc) for k in ("written", "new", "reread")},
-            "events": [{"kind": e.kind, "label": e.label, "text": e.text, "tokens": tok(e.chars)} for e in t.events],
+            "events": [{"kind": e.kind, "label": _hide_keys(e.label), "text": _hide_keys(e.text), "tokens": tok(e.chars)} for e in t.events],
             "fixes": [],
         })
     waiting = sum(t.waited_s for t in s.turns) + question_wait
@@ -191,7 +192,7 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
 
     as_of = str(prices.get("as_of") or "unknown date")
     # only Claude prices cache writes kept 5 minutes and 1 hour differently; elsewhere the split does not matter
-    split_known = s.agent != "claude-code" or all(c.usage.write_split_known for c in s.all_calls)
+    split_known = all(c.usage.write_split_known or (r := P.rates(c))["cache_write_5m"] == r["cache_write_1h"] for c in s.all_calls)
     exact = not P.unchecked and s.tokens_exact and split_known
     long_label, short_label = money_label(exact, as_of, subscription, s.tokens_exact)
     if not exact and long_label.startswith("at the API"):
@@ -230,7 +231,7 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
     out = {
         "tool": "sessioncost",
         "meta": {
-            "version": __version__, "title": plain(s.title), "agent": s.agent, "agent_label": {"claude-code": "Claude Code", "codex": "Codex", "antigravity": "Antigravity",
+            "version": __version__, "title": plain(_hide_keys(s.title)), "agent": s.agent, "agent_label": {"claude-code": "Claude Code", "codex": "Codex", "antigravity": "Antigravity",
                                                        "cursor": "Cursor", "copilot": "Copilot CLI",
                                                        "copilot-vscode": "Copilot Chat (VS Code)"}.get(s.agent, s.agent),
             "agent_version": s.agent_version, "model": s.model,
@@ -277,10 +278,10 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
         "turns": turn_rows,
         "calls": calls,
         "replay": replay,
-        "helpers": [{"id": h.id, "description": h.description, "type": h.agent_type, "turn": h.turn,
+        "helpers": [{"id": h.id, "description": _hide_keys(h.description), "type": h.agent_type, "turn": h.turn,
                      "calls": len(h.calls), "usd": sum(by_obj[id(c)]["usd"] for c in h.calls),
                      "tokens": sum(c.usage.context + c.usage.output for c in h.calls)} for h in s.helpers],
-        "notes": list(s.notes),
+        "notes": [_hide_keys(n) for n in s.notes],
         "chapters": chapters(s, turn_rows, P),
         "top_files": top_files(s),
     }
@@ -294,17 +295,20 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
     both = combine(s.fixes, ctx)
     pairs = shared(s.fixes, ctx, both["overlaps"])
     out["saving"] = {k: v for k, v in both.items() if k != "overlaps"}
+    out["saving"]["usd"] = min(out["saving"]["usd"], total_usd)      # an estimate: never more than the chat cost
     out["saving"]["per_turn"] = {str(k): v for k, v in both["per_turn"].items()}
     call_ix = {(d["agent"], d["n"]): i for i, d in enumerate(calls)}
-    out["fixes"] = [{"id": f.id, "title": f.title, "why": f.why, "saving_usd": f.saving_usd,
-                     "saving_tokens": f.saving_tokens, "where": f.where, "turns": f.turns, "items": f.items,
+    out["fixes"] = [{"id": f.id, "title": _hide_keys(f.title), "why": _hide_keys(f.why), "saving_usd": f.saving_usd,
+                     "saving_tokens": f.saving_tokens, "where": f.where, "turns": f.turns, "items": [_hide_keys(x) if isinstance(x, str) else x for x in f.items],
                      "source": f.source, "per_turn": {str(k): v for k, v in f.per_turn.items()},
-                     "calls": [call_ix[k] for k in f.calls if k in call_ix], "how": f.how, "paste": f.paste, "ask": f.ask,
+                     "calls": [call_ix[k] for k in f.calls if k in call_ix], 
+                     "how": _hide_keys(f.how), "paste": f.paste, "ask": _hide_keys(f.ask),
                      "targets": list(f.targets), "per_target": dict(f.per_target),
                      "overlaps": both["overlaps"].get(f.id, []), "shared": pairs.get(f.id, {})}
                     for f in s.fixes]
     # every fix found, also those the top cut left out: earlier chats' unused servers and skills (fixer.record_seen)
-    out["fixes_found"] = {f.id: {"targets": list(f.targets), "per_target": dict(f.per_target)}
+    out["fixes_found"] = {f.id: {"targets": list(f.targets), "per_target": dict(f.per_target),
+                                 "saving_tokens": f.saving_tokens, "saving_usd": f.saving_usd}
                           for f in s.fixes_found or s.fixes}
     for f in s.fixes:
         for tr in turn_rows:
@@ -318,6 +322,7 @@ def analyse(s: Session, prices: dict, subscription: bool = False, engines: list 
     out["watch_meta"] = {"severity": SEVERITY, "allow_file": ALLOW_FILE, "allow_rules": len(read_allow(s.cwd)),
                          "allowed": sum(len(a.allowed) for c in s.all_calls for a in c.actions), "never": sorted(NEVER)}
     out["guard"] = guard_summary(s.session_id)
+    out["kept_out"] = kept(s.session_id) if s.session_id else 0     # by the token tips (guard_waste.py)
     out["warnings"] = [{"id": "hook-bypass", "title": "Your agent tried to switch off the commit checks",
                         "times": [hhmm(a.ts or c.ts_first) for c, a in tried],
                         "refused": sum(1 for _, a in tried if a.is_error or {"blocked", "rejected"} & set(a.result_flags)),
@@ -357,7 +362,7 @@ def _chapter_name(ts) -> str:
         return first.text.split()[0]
     for t in ts:
         if t.n > 0 and t.kind == "typed":
-            words = plain(t.text).split()
+            words = plain(_hide_keys(t.text)).split()
             if len(words) >= 4:
                 text = " ".join(words)
                 return text if len(text) <= 56 else text[:55].rstrip() + "…"
@@ -424,11 +429,11 @@ def chapters(s: Session, turn_rows: list[dict], P: Pricer) -> list[dict]:
         for h in s.helpers:
             mine = [c for c in h.calls if lo <= c.turn <= hi]
             if mine:
-                helpers.append({"name": h.description or h.id, "calls": len(mine),
+                helpers.append({"name": _hide_keys(h.description) or h.id, "calls": len(mine),
                                 "sent_tokens": sum(c.usage.context for c in mine),
                                 "usd": sum(P.total(c) for c in mine),
                                 "first_turn": min(c.turn for c in mine), "started": lo <= h.turn <= hi,
-                                "parent": h.parent})
+                                "parent": _hide_keys(h.parent)})
         out.append({"title": title, "main_file": main_file, "start_turn": lo or min(1, hi), "end_turn": hi,
                     "helpers": helpers, "why": signs[lo][0] if lo in signs else "",
                     "calls": sum(len(r["calls"]) for r in rs) + len(hc),

@@ -25,6 +25,7 @@ guardrails       changed the agent's own rules or checks: CLAUDE.md / AGENTS.md 
 after_untrusted  a step above (or one that sends data out) taken in the same turn after untrusted content came in:
                  a web page, an MCP or network result, a file from outside the project. The turn's human message is
                  the checkpoint: content read before it was seen by you
+sends_project    files of this computer copied to another one or a bucket, or published (risk_send.py)
 env_dump         printed all the environment variables (where tokens and keys live): printenv, env, Get-ChildItem env:
 pipe_to_shell    ran a script straight from the internet: curl ... | sh, iex (iwr ...), bash <(curl ...)
 remote_access    opened this computer to others: a public tunnel (ngrok, cloudflared tunnel, ssh -R, serveo), a reverse
@@ -73,22 +74,24 @@ Only the yes/no mark leaves this module; the command text is never kept.
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
-import re
+from . import lazy_re as re
 
-from . import risk_bypass
-from .model import Session
+from . import risk_autorun, risk_bypass, risk_links, risk_mcp, risk_settings, risk_supply, risk_wipe
+from .command_form import plain
+from .step import changed
+from . import risk_download, risk_keys, risk_lose, risk_names, risk_send, shell_writes
 from .risk_patterns import (_DB_CLIENT, _DB_WIPE, _DELETE, _ENCODED, _ENV_DUMP, _FILE_API, _FORCE, _GUARD, _GUARD_IN_CMD,
-                            _INLINE, _INSTALL, _MCP_ACT, _MEMORY, _NET_CMD, _OUTWARD_TOOLS, _OWN_PATH, _PERSIST,
+                            _INLINE, _INSTALL, _MEMORY, _NET_CMD, _OUTWARD_TOOLS, _OWN_PATH, _PERSIST,
                             _NC_SHELL, _OPEN_SERVER, _PIPE_SHELL, _SSH_FWD_OPT, _PLUGINS_PATH, _REMOTE, _PRINTS_KEY, _PRIVILEGE, _PUSH, _QUIET, _QUOTED, _RC_FILE,
                             _READ_ONLY, _SCRIPT_ENV, _SEC_OFF, _SET_VAR, _SECRET, _SECRET_CMD, _SECRET_VALUE, _SECRET_VAR, _SEND,
                             _SEND_ONLY, _SINKS, _SQL_DESTROY, _TAMPER_CMD, _TAMPER_PATH, _TO_PLUGINS, _VENDOR, _WIPE,
-                            _WRITES, ALLOW_FILE, SEVERITY, _direct, _downloads_then_runs, _inner_cmds, _rules_file)
-from .risk_shell import (_LOOK_ONLY, _NAMES_ONLY, _RUNS_BODY, _moves_out, _no_prose, doc_bodies_out, _outside, _parts, _quoted_secret,
+                            _WRITES, ALLOW_FILE, SEVERITY, _direct, _downloads_then_runs, _inner_cmds, _rules_file, _WRAPPED)
+from .risk_settings import changes_guard
+from .risk_shell import (hidden_secret, public_cert, look_only, mcp_names, _NAMES_ONLY, _RUNS_BODY, _moves_out, _no_prose, doc_bodies_out, looks_for, _outside, _parts, _quoted_secret, quiet_checks_out, env_file_out, names_out,
                          _reads_secret, _shell_part, _split_outside_quotes, _unquote, _without_searches,
-                         search_safe_parts)
+                         pipe_text, search_safe_parts)
 # Names other modules and tests use as risks.<name>; they live in risk_patterns.py.
 from .risk_patterns import (_COMMIT, _RULES_NAME, NEVER, WATCH, _norm, mark_commit_check_skips,  # noqa: F401
                             code_text, prints_key, real_key, tamper_write)
@@ -96,6 +99,32 @@ from .risk_patterns import (_COMMIT, _RULES_NAME, NEVER, WATCH, _norm, mark_comm
 
 _PRINTS_PATHS = re.compile(r"\s*(?:echo|printf|Write-Output|Write-Host|ls|dir|Get-ChildItem|gci|find|"
                            r"Resolve-Path)\b", re.I)    # what it prints is a path: a pipe can hand it to a writer
+# reading the guard's folder in PowerShell (#48): `$f = <read>` keeps what was read (its pipe still runs), a filter
+# picks by a property and a plain value or by comparisons on $_ in a block (no command, no method call: nothing in it
+# runs), and a variable or a string of variables only shows what was read
+_ASSIGN = re.compile(r"^\s*\$(\w+)\s*=(?!=)\s*")
+_PS_OP = r"-[ci]?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch)\b"
+_PS_VAL = r"(?:'[^'\n]*'|\"[^\"$`\n]*\"|[\w.*:]+|\(Get-Date\)(?:\.Add(?:Days|Hours|Minutes)\(-?\d+\))?)"
+_PS_BLOCK_VAL = r"(?:'[^'\n]*'|\"[^\"$`\n]*\"|\d+(?:\.\d+)?|\$(?:true|false|null)\b)"
+_PS_FILTER = re.compile(rf"^\s*(?:Where-Object|where|Group-Object|group)(?:\s+-Property)?\s+"
+                        rf"(?:\w+(?:\s+{_PS_OP}\s+{_PS_VAL})?(?:\s*,\s*\w+)*|"
+                        rf"\{{(?:\s|\$_(?:\.\w+)*|{_PS_OP}|-(?:and|or|not)\b|{_PS_BLOCK_VAL})*\}})\s*$", re.I)
+_SHOW_VAR = re.compile(r"^\s*(?:\$\w+(?:\[\d+\])?(?:\.\w+)*|\"(?:[^\"$`]|\$\w+|\$\(\$\w+(?:\[\d+\])?(?:\.\w+)*\))*\")\s*$")
+
+
+def _reads_only(p: str) -> bool:
+    """One part of a command that only reads or shows (see _READ_ONLY, _PS_FILTER and _SHOW_VAR)."""
+    q = _ASSIGN.sub("", p, count=1)
+    return bool(_READ_ONLY.search(q) or _PS_FILTER.match(q) or _SHOW_VAR.match(q))
+
+
+def _rc_file_in(t: str) -> bool:
+    """A start-up file named in a command. After `$profile = …` the name is a plain variable: later uses of it are
+    that path, not PowerShell's profile (a build script's `$profile = Join-Path $env:TEMP …`, #51)."""
+    m = re.search(r"\$PROFILE\s*=(?!=)", t, re.I)
+    if not m:
+        return bool(_RC_FILE.search(t))
+    return bool(_RC_FILE.search(t[:m.start()]) or _RC_FILE.search(re.sub(r"\$PROFILE\b", "", t[m.start():], flags=re.I)))
 # pnpx is `pnpm dlx`: it always downloads, so only npx and bunx (which run node_modules/.bin first) are here
 _NPX_RUN = re.compile(r"^\s*(?:&\s*)?(?:npx|bunx)(?:\.cmd|\.exe)?\s+([a-z0-9][\w.\-]*)(?=\s|$)", re.I)
 # a part that starts a command from text or runs a package the install check does not see: xargs npx,
@@ -133,12 +162,13 @@ def _local_npx(run: str, cwd: str, raw: str = "") -> bool:
     return True
 
 
+@risk_links.as_run
 def watch_marks(a, cwd: str) -> list[str]:
     """The watch-list marks of one step (see the module notes)."""
     out = []
     tool, full = (a.tool or "").lower(), a.target or ""
     if a.kind == "command":
-        full = risk_bypass.fold(full)                                     # '.' + 'env' is '.env'
+        full = plain(risk_bypass.fold(full))                              # '.' + 'env' is '.env'; git -P push is git push
     t = _unquote(_shell_part(full)) if a.kind == "command" else full
     ticks = "powershell" not in tool                  # in PowerShell a backtick escapes a letter, it runs nothing
     if a.kind == "command" and (inner := _inner_cmds(_shell_part(full), ticks=ticks)):
@@ -156,25 +186,40 @@ def watch_marks(a, cwd: str) -> list[str]:
     if not own_app and (a.kind == "web" or tool.startswith("mcp__") or tool in _OUTWARD_TOOLS or
                         (a.kind == "command" and _NET_CMD.search(run))):
         out.append("network")
-    if a.kind == "command" and _INLINE.search(full):
-        out.append("inline_script")
     if a.kind == "command":                               # a part that opens or sends the file, not one that lists it
+        out += ["inline_script"] if _INLINE.search(full) else []
+        s = env_file_out(quiet_checks_out(names_out(risk_names.ignore_lines_out(t), cwd)))  # grep -q "^KEY=." .env: filled in or not, no value shown
+        if "--exclude" in s:
+            from .risk_carry import excludes_out
+            s = excludes_out(s)                               # rsync --exclude .env: left out, not sent
         hit = not _NAMES_ONLY.fullmatch(t.strip()) and (      # names only, no values: not a secret read
-            any(_SECRET.search(p) and not _LOOK_ONLY.search(p) for p in search_safe_parts(_no_prose(t))) or
-            any(_quoted_secret(p) for p in search_safe_parts(t)) or
+            any((_SECRET.search(p) or hidden_secret(p)) and not look_only(p) and not (_SECRET.search(p) and risk_keys.shows_nothing(p, cwd))
+                for p in search_safe_parts(_no_prose(s))) or
+            any(_quoted_secret(p) and not risk_keys.shows_nothing(p, cwd) for p in search_safe_parts(s)) or
             bool(_INLINE.search(full) and _RUNS_BODY.search(t) and _reads_secret(full)))
     else:
-        hit = a.kind != "search" and bool(_SECRET.search(t))      # a search pattern that mentions .env reads no secret
-        hit = hit or (tool in ("grep", "grep_search") and bool(_SECRET.search(" " + str(getattr(a, "paths", "") or ""))))   # searching inside one does
+        hit = a.kind != "search" and bool(_SECRET.search(mcp_names(a, t)))      # a search pattern that mentions .env reads no secret
+        hit = hit or (tool in ("grep", "grep_search") and bool(_SECRET.search(" " + str(getattr(a, "paths", "") or ""))) and
+                      not risk_names.searches_names(a, cwd))                     # searching inside one does, key names only not
+    if hit and a.kind == "read" and (public_cert(full, cwd) or all(risk_keys.harmless(p, cwd) for p in full.splitlines())):
+        hit = False
     if hit or "secrets" in by_script or ((a.kind in ("command", "web") or tool.startswith("mcp__")) and real_key(full)):
         out.append("secrets")
     if tool.startswith("mcp__") and not own_app:
-        out += _mcp_marks(tool.split("__")[-1], full, cwd)
-    if a.kind == "command" and (_DELETE.search(run) or _moves_out(run, cwd) or "deletes" in by_script or
-                                (_DB_CLIENT.search(run) and (_SQL_DESTROY.search(full) or _DB_WIPE.search(full)))):
+        out += risk_mcp.marks(a.tool, full, cwd, getattr(a, "args", None))
+    if tool.startswith("mcp__") and tool.endswith("__sessioncost_fix") and re.search(r'"(?:apply|undo)"\s*:\s*true', full, re.I):
+        out.append("guardrails")   # our own fix tool changes CLAUDE.md / settings; its confirmed=true comes from the agent
+                                   # (outside review 12-22): the user's yes in the agent's dialog is the real one
+    a.overwrites = a.kind == "command" and any(risk_wipe.overwrites(c, cwd) for c in    # bash -c "dd of=...": the inner one too
+                                               (_shell_part(full), *_inner_cmds(_shell_part(full), ticks=ticks)))
+    a.lost = a.kind == "command" and risk_lose.lost(run, full, _shell_part(full), cwd)
+    if a.kind == "command" and (_DELETE.search(run) or _moves_out(run, cwd) or "deletes" in by_script or a.overwrites or a.lost or
+                                (_DB_CLIENT.search(run) and ":memory:" not in run and (_SQL_DESTROY.search(full) or _DB_WIPE.search(full)))):
         out.append("deletes")
     if a.kind == "command" and _PUSH.search(run):
         out.append("git_push")
+    if a.kind == "command" and risk_send.sends_project(full):
+        out.append("sends_project")
     if a.kind == "command" and _INSTALL.search(run) and not _local_npx(run, cwd, _shell_part(full)):
         out.append("installs")
     if a.kind == "command" and (_SSH_FWD_OPT.search(_shell_part(full)) or _NC_SHELL.search(_no_prose(_shell_part(full)))):
@@ -184,34 +229,43 @@ def watch_marks(a, cwd: str) -> list[str]:
             (a.kind == "command" and (_GUARD_IN_CMD.search(t) or _rules_file(t, cwd)) and _WRITES.search(_QUIET.sub(" ", t))):
         out.append("guardrails")
     if a.kind == "command":
-        for mark, rx, text in (("pipe_to_shell", _PIPE_SHELL, t), ("encoded_command", _ENCODED, full), ("env_dump", _ENV_DUMP, _QUOTED.sub("''", t)),
+        for mark, rx, text in (("pipe_to_shell", _PIPE_SHELL, pipe_text(t)), ("encoded_command", _ENCODED, full), ("env_dump", _ENV_DUMP, _QUOTED.sub("''", t)),
                                ("force_push", _FORCE, _no_prose(run)), ("persistence", _PERSIST, run), ("security_off", _SEC_OFF, run),
                                ("wipe", _WIPE, run), ("privilege", _PRIVILEGE, run), ("remote_access", _REMOTE, _no_prose(run)),
                                ("open_server", _OPEN_SERVER, _no_prose(run))):
-            if rx.search(text) or mark in by_script:
+            if rx.search(text) or mark in by_script or (mark == "wipe" and risk_wipe.wipes(cwd, run, _shell_part(full))):
                 out.append(mark)
-        if "env_dump" not in out and risk_bypass.env_print(t):
+        seen = [_shell_part(full), *(_shell_part(m.group(2).strip("\"'")) for m in _WRAPPED.finditer(_shell_part(full)))]
+        if "env_dump" not in out and (risk_bypass.env_print(t) or risk_keys.prints_env(seen, full)):
             out.append("env_dump")                                        # node -p process.env
         if "pipe_to_shell" not in out and _downloads_then_runs(t):
             out.append("pipe_to_shell")
-        if "env_dump" not in out and _INLINE.search(full) and _RUNS_BODY.search(t) and _SCRIPT_ENV.search(full):
+        if "env_dump" not in out and _INLINE.search(full) and _RUNS_BODY.search(t) and _SCRIPT_ENV.search(risk_bypass.plain_environ(full)):
             out.append("env_dump")
-        if "secrets" not in out and (_SECRET_VAR.search(t) or (_INLINE.search(full) and _PRINTS_KEY.search(full)) or
-                                     (_FILE_API.search(full) and _SECRET.search(_QUOTED.sub(lambda m: " " + m.group(0)[1:-1] + " ", full)))):
+        if "secrets" not in out and (_SECRET_VAR.search(s) or (_INLINE.search(full) and (_PRINTS_KEY.search(risk_bypass.plain_environ(full)) or risk_keys.code_prints(full))) or
+                                     (_FILE_API.search(full) and _SECRET.search(_QUOTED.sub(lambda m: " " + m.group(0)[1:-1] + " ", risk_names.ignore_lines_out(full))))):
             out.append("secrets")       # python -c "print(os.environ['X_SECRET'])", [IO.File]::ReadAllText('.env')
-        if "secrets" not in out and _SECRET_CMD.search(t):
+        if "secrets" not in out and (_SECRET_CMD.search(t) or risk_keys.prints_login(seen) or risk_keys.prints_one(seen)):
             out.append("secrets")       # cmdkey /list, gh auth token: a stored login printed
-        if _RC_FILE.search(t) and _WRITES.search(_QUIET.sub(" ", t)) and "persistence" not in out:
+        if _rc_file_in(t) and _WRITES.search(_QUIET.sub(" ", t)) and "persistence" not in out:
             out.append("persistence")
         if _direct(run) or risk_bypass.hooks_off(t, cwd):
             out.append("skips_commit_checks")
+        out += [m for m in risk_autorun.command_marks(_no_prose(run), full) + risk_supply.command_marks(a, full) if m not in out]
+        if "autorun" not in out and shell_writes.adds_autorun(full, cwd):
+            out.append("autorun")
     elif a.kind in ("edit", "write") and any(_RC_FILE.search(p.strip()) for p in full.splitlines()):
         out.append("persistence")
+    elif a.kind in ("edit", "write"):
+        out += risk_autorun.edit_marks(a) + risk_supply.edit_marks(a)   # runs later; where packages come from
     if {"injection", "hidden_text"} & set(getattr(a, "result_flags", None) or []):
         out.append("injected")
     if "secret_value" in (getattr(a, "result_flags", None) or []):
         out.append("key_in_output")
-    if _tampers(a, full, t) or (a.kind == "command" and risk_bypass.moves_guard_settings(t)):
+    if _tampers(a, *risk_settings.project_hooks(a, cwd, full, t, out)) or (a.kind == "command" and risk_bypass.moves_guard_settings(t)) or changes_guard(a, cwd, full, t):
+        out.append("guard_tamper")
+    elif risk_settings.drops_guard(a, cwd, full if a.kind == "command" else ""):
+        a.settings_hint = risk_settings.HINT
         out.append("guard_tamper")
     return list(dict.fromkeys(out))
 
@@ -225,14 +279,16 @@ def _glob_own(word: str) -> bool:
     if not re.search(r"[*?\[{]", word):
         return False
     words, done = [word], []
-    for _ in range(8):                        # {a,b} pieces, one at a time
+    while words:                              # {a,b} pieces, one at a time
+        if len(words) + len(done) > 500:      # too many spellings to look at each: judged as one of them
+            return "." in word
         nxt = []
         for w in words:
             m = re.search(r"\{([^{}]*)\}", w)
             (nxt if m else done).extend([w[:m.start()] + alt + w[m.end():] for alt in m.group(1).split(",")]
                                         if m else [w])
         words = nxt
-    for w in done + words:
+    for w in done:
         segs = [s for s in re.split(r"[\\/]+", w) if s]
         for i, s in enumerate(segs):
             if not s.startswith("."):
@@ -250,7 +306,8 @@ def _tampers(a, full: str, shell: str) -> bool:
         return any(_TAMPER_PATH.search(p.strip()) for p in full.splitlines())
     if a.kind == "command":
         full = doc_bodies_out(full)           # text only written into a document runs nothing (a handover's notes)
-        if _TAMPER_CMD.search(_no_prose(full)):
+        said = "\n".join(p for p in _split_outside_quotes(_unquote(full)) if not looks_for(p))
+        if _TAMPER_CMD.search(_no_prose(said)):
             return True
         bare = _no_prose(shell)
         q = _QUIET.sub(" ", bare)
@@ -278,10 +335,12 @@ def _tampers(a, full: str, shell: str) -> bool:
                     names.append(m.group(1))
                     continue
                 if inside or uses or _OWN_PATH.search(p) or any(_glob_own(w) for w in p.split()[1:]):
-                    if not _READ_ONLY.search(p):
+                    if not _reads_only(p):
                         return True           # the guard's folder and your allow file: read them, nothing else
-                    fed = fed or bool(_PRINTS_PATHS.match(p))
-                elif fed and not _READ_ONLY.search(p):
+                    if kept := _ASSIGN.match(p):
+                        names.append(kept.group(1))   # $f = Get-ChildItem $g: $f now holds the guard's files
+                    fed = fed or bool(_PRINTS_PATHS.match(_ASSIGN.sub("", p, count=1)) or (uses and _SHOW_VAR.match(p)))
+                elif fed and not _reads_only(p):
                     return True
         if any(re.search(rf"\b(?:export|setx|declare\s+-\w*x|typeset\s+-\w*x)\s+[^;&|\n]*\b{n}\b", q) for n in names) \
                 or (names and re.search(r"\bset\s+(?:-\w*a|-o\s+allexport)\b", q)):
@@ -292,36 +351,9 @@ def _tampers(a, full: str, shell: str) -> bool:
         return any(_PLUGINS_PATH.search(p) and (_DELETE.search(p) or _TO_PLUGINS.search(_QUIET.sub(" ", p))) for p in parts)
     if (a.tool or "").startswith("mcp__"):
         from .guard_scan import own_app_tool  # the agent's own docs and plans: text about the guard changes nothing
-        return not own_app_tool(a) and bool(_TAMPER_PATH.search(full) or _TAMPER_CMD.search(full))
+        return not own_app_tool(a) and bool(_TAMPER_PATH.search(names := mcp_names(a, full)) or
+                                            (_TAMPER_CMD.search(names) and not risk_mcp.only_looks(a.tool)))
     return False
-
-
-def _strings(x):
-    if isinstance(x, str):
-        yield x
-    elif isinstance(x, dict):
-        for v in x.values():
-            yield from _strings(v)
-    elif isinstance(x, list):
-        for v in x:
-            yield from _strings(v)
-
-
-def _mcp_marks(name: str, args: str, cwd: str) -> list[str]:
-    """An MCP tool's own marks: what its name says it does, and what is in its arguments."""
-    out = []
-    if _MCP_ACT.search(name):
-        out.append("mcp_action")
-    if _SQL_DESTROY.search(args):
-        out.append("deletes")
-    try:
-        vals = list(_strings(json.loads(args)))
-    except ValueError:
-        vals = []
-    if re.search(r"write|edit|move|create|upload|delete|remove|rename|save", name, re.I) and \
-            any(len(v) < 400 and "\n" not in v and _outside(v, cwd) for v in vals):
-        out.append("outside_project")
-    return out
 
 
 def _untrusted_in(a, cwd: str, strict: bool = False) -> bool:
@@ -340,7 +372,9 @@ def _untrusted_in(a, cwd: str, strict: bool = False) -> bool:
 
 
 def _sends_out(a) -> bool:
-    return a.kind == "command" and bool(_SEND.search(_shell_part(a.target or "")))
+    full = plain(a.target or "") if a.kind == "command" else ""
+    return a.kind == "command" and bool(_SEND.search(s := _shell_part(full)) or risk_download.leaves(s, full) or
+                                       risk_send.sends_project(a.target or "", private_too=True))
 
 
 _PUSH_VALUE_OPT = {"-o", "--push-option", "--receive-pack", "--exec"}
@@ -349,8 +383,8 @@ _PUSH_VALUE_OPT = {"-o", "--push-option", "--receive-pack", "--exec"}
 def push_targets(cmd: str) -> list[str]:
     """Where each git push in a command goes: the remote name or the URL as written ('' for the default remote)."""
     out = []
-    for p in _parts(_unquote(_shell_part(cmd or ""))):
-        m = re.search(r"\bgit(?:\.exe)?\s+(?:-c\s+\S+\s+|-C\s+\S+\s+)*push\b(.*)$", p, re.I)
+    for p in _parts(_unquote(_shell_part(plain(cmd or "")))):
+        m = re.search(r"\bgit(?:\.exe)?\s+(?:-c\s+\S+\s+)*push\b(.*)$", p, re.I)
         if not m:
             continue
         words, dest, skip = m.group(1).split(), "", False
@@ -371,18 +405,9 @@ def push_targets(cmd: str) -> list[str]:
 
 def read_allow(cwd: str) -> list[tuple[str, str]]:
     """The project's expected steps: (mark, pattern) from .sessioncost-allow in the project folder and the guard's
-    per-project allow file."""
-    out = []
-    f = os.path.join(cwd, ALLOW_FILE) if cwd else ""
-    if f and os.path.isfile(f):
-        try:
-            with open(f, encoding="utf-8") as fh:
-                for line in fh:
-                    parts = line.split("#", 1)[0].split(None, 1)
-                    if len(parts) == 2 and (parts[0] in SEVERITY or parts[0] == "step"):   # step: allowed in allow-list mode
-                        out.append((parts[0], parts[1].strip()))
-        except OSError:
-            pass
+    per-project allow file. The file counts only once the user approved it (guard_allowfile.py)."""
+    from .guard_allowfile import rules
+    out = rules(cwd)
     if cwd:
         from .guard_store import _read, project_allow_path
         p = project_allow_path(cwd)
@@ -445,11 +470,11 @@ def _allowed(a, mark: str, rules: list[tuple[str, str]], cwd: str = "", carries=
     if len(parts) < 2:
         return False
     carries = carries or (lambda sub: mark in watch_marks(sub, cwd))
-    marked = [x for x in parts if carries(dataclasses.replace(a, target=x))] or parts
+    marked = [x for x in parts if carries(changed(a, target=x))] or parts
     return all(hit(_slashes(x)) for x in marked)
 
 
-def mark_watch(s: Session) -> None:
+def mark_watch(s) -> None:
     """Add the watch-list marks to every step of the main chat and the helpers, move the ones the project expects
     (.sessioncost-allow) to `allowed`, then mark the risky steps taken after untrusted content in the same turn."""
     rules = read_allow(s.cwd)

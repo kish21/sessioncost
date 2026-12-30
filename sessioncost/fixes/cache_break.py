@@ -85,8 +85,8 @@ def cache_break(s: Session, pr) -> Fix | None:
         why=(f"Normally the earlier conversation is re-read from the prompt cache at ~{pct}% of the input price. "
              f"On {n} call{'s' if n != 1 else ''} ({top_reason}), the cache missed and ~{total_tok:,} tokens "
              f"had to be written again at full price."),
-        saving_usd=total_usd, saving_tokens=total_tok, claims=led.claims,
-        where=turns_where(turns), turns=turns, items=items[:6], per_turn=per_turn, calls=hit_calls,
+        saving_usd=total_usd, saving_tokens=0, claims=led.claims,      # the same tokens, cheaper: money only
+        where=turns_where(turns), turns=turns, items=items[:6], calls=hit_calls,
         how=("1. Before a long pause, finish the current step or run /compact (or start a new chat) when you return.\n"
              "2. Avoid changing MCP servers, tool sets, or models in the middle of a long chat."),
         paste=False,

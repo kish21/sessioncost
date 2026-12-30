@@ -12,7 +12,8 @@ of the old conversation a new chat would drop. Adding the fixes up would count t
 4. "price" claims (the cache broke) make tokens cheaper without cutting any: money only.
 5. Never more than the call sent.
 
-Fixes without claims: Step 0 fixes (same text on every call, nothing else points at it) count on their own line; a
+Fixes without claims: Step 0 fixes (the same text on every main call) count on their own line, only for the calls that
+would still have happened (rule 1), and rule 5 holds for both together (review 2026-12-29); a
 cheaper model (tokens 0) counts only on the share of tokens the other fixes leave; any other fix (a plugged-in engine)
 is added as it is.
 """
@@ -35,7 +36,9 @@ def combine(fixes: list[Fix], ctx: dict[tuple[str, int], tuple[int, int]]) -> di
     by_call: dict[tuple, list[tuple[str, Claim]]] = defaultdict(list)
     overlaps: dict[str, set] = defaultdict(set)
     tokens, usd, setup, per_turn = 0, 0.0, 0, defaultdict(int)
+    setup_usd = 0.0
     price_only: list[Fix] = []
+    step0: list[str] = []
     for f in fixes:
         if f.claims:
             for c in f.claims:
@@ -44,21 +47,32 @@ def combine(fixes: list[Fix], ctx: dict[tuple[str, int], tuple[int, int]]) -> di
             price_only.append(f)
         elif not f.turns and not f.per_turn:
             setup += f.saving_tokens
-            usd += f.saving_usd
+            setup_usd += f.saving_usd
+            step0.append(f.id)
         else:
             tokens += f.saving_tokens
             usd += f.saving_usd
             for t, v in f.per_turn.items():
                 per_turn[int(t)] += v
 
+    mains = sum(1 for agent, _ in ctx if agent == "main")
+    each = setup / mains if mains else 0.0                 # what the Step 0 fixes take out of one main call
+    gone = 0                                               # main calls that would not have happened: no Step 0 either
     for call, cl in by_call.items():
         whole = [x for x in cl if x[1].kind == "whole"]
+        main = call in ctx and call[0] == "main"
         price_usd = 0.0
         if whole:
             _, w = max(whole, key=lambda x: (x[1].tokens, x[1].usd))
             tok, money = w.tokens, w.usd
             if len({i for i, _ in cl}) > 1:
                 _pairs(overlaps, [i for i, _ in cl])
+            if main:
+                gone += 1
+                for a in step0:
+                    for b in {i for i, _ in whole}:
+                        overlaps[a].add(b)
+                        overlaps[b].add(a)
         else:
             best: dict[tuple, tuple[str, Claim]] = {}
             on_source: dict[tuple, set] = defaultdict(set)
@@ -86,6 +100,8 @@ def combine(fixes: list[Fix], ctx: dict[tuple[str, int], tuple[int, int]]) -> di
                     prices[c.source] = max(prices.get(c.source, 0.0), c.usd)
             price_usd = sum(prices.values())
         sent = ctx.get(call, (None, None))[0]
+        if sent is not None and main and not whole:
+            sent = max(0, int(sent - each))
         if sent is not None and tok > sent:
             money *= sent / tok
             tok = sent
@@ -94,7 +110,10 @@ def combine(fixes: list[Fix], ctx: dict[tuple[str, int], tuple[int, int]]) -> di
         if tok:
             per_turn[cl[0][1].turn] += tok
 
+    if gone:
+        setup, setup_usd = round(setup * (mains - gone) / mains), setup_usd * (mains - gone) / mains
     tokens += setup
+    usd += setup_usd
     if price_only:
         total = sum(v[0] for v in ctx.values())
         kept = max(0.0, 1 - tokens / total) if total else 1.0

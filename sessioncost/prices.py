@@ -165,7 +165,10 @@ def _merge(base: dict, extra: dict) -> dict:
         if k == "models" and isinstance(v, dict):
             models = {m: dict(r) for m, r in base.get("models", {}).items()}
             for m, r in v.items():
-                models[m] = {**models.get(m, {}), **r}
+                old = models.get(m, {})
+                if {"input", "output"} & r.keys():           # your own price stays when the vendor changes the list price
+                    old = {k: x for k, x in old.items() if k != "changes"}
+                models[m] = {**old, **r}
             out["models"] = models
         elif k == "providers" and isinstance(v, dict):
             provs = {p: {m: dict(r) for m, r in tbl.items()} for p, tbl in (base.get("providers") or {}).items()
@@ -240,6 +243,20 @@ def load(extra_file: str | None = None, user_file=AUTO, *,
                         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
                             bad.append(m)
                             break
+                else:                         # a model the list does not know: the parts you left out are filled in
+                    if not set(CLASSES) <= {**prices["models"].get(m, {}), **r}.keys():
+                        try:
+                            data["models"][m] = {**fill(m, r, prices["models"])[0], **r}
+                        except ValueError:
+                            bad.append(m)
+            for tbl in (data.get("providers") or {}).values() if isinstance(data.get("providers"), dict) else ():
+                for m, r in list(tbl.items()) if isinstance(tbl, dict) else ():
+                    if isinstance(r, dict) and not set(CLASSES) <= r.keys():
+                        try:
+                            tbl[m] = {**fill(m, {**prices["models"].get(normalise(m), {}), **r}, prices["models"])[0], **r}
+                        except ValueError:
+                            del tbl[m]
+                            problems.append(f"In the price file {f}, {m} needs input and output prices.")
             if bad:
                 data = {**data, "models": {m: r for m, r in data["models"].items() if m not in bad}}
                 problems.append(f"In the price file {f}, {', '.join(bad)} {'has' if len(bad) == 1 else 'have'} invalid "
@@ -334,7 +351,7 @@ def parse_model(model: str) -> tuple[str, str, str]:
     Handles AWS Bedrock ('us.anthropic.claude-opus-4-6-20251001-v1:0', 'global.anthropic...', 'bedrock/...'),
     Google Vertex AI ('publishers/anthropic/models/claude-...@20251001', 'vertex/us-east5/...', '...@20251001'),
     and Azure OpenAI ('azure/gpt-5.5', 'azure/eastus/gpt-5.5')."""
-    raw = re.sub(r"\[.*?\]", "", (model or "").strip().lower())
+    raw = re.sub(r"\[.*?\]", "", (model or "").strip().lower()).removeprefix("models/")
     provider, region = "", ""
     if raw.startswith("bedrock/"):
         provider, raw = "bedrock", raw[len("bedrock/"):]
@@ -364,15 +381,18 @@ def parse_model(model: str) -> tuple[str, str, str]:
         raw = re.sub(r"@\d{8}$", "", raw)
     raw = re.sub(r"-v\d+:\d+$", "", raw)
     raw = re.sub(r"-\d{8}$", "", raw)
-    return raw, provider, region
+    return _DOTTED.sub(r"\1-\2", raw), provider, region
+
+
+_DOTTED = re.compile(r"^(claude-[a-z]+-\d+)\.(\d+)")       # Copilot and others write claude-haiku-4.5 for claude-haiku-4-5
 
 
 def normalise(model: str) -> str:
-    """'claude-opus-5[1m]' -> 'claude-opus-5'; 'claude-haiku-4-5-20251001' -> 'claude-haiku-4-5'."""
-    m = re.sub(r"\[.*?\]", "", (model or "").strip().lower())
+    """'claude-opus-5[1m]' -> 'claude-opus-5'; 'claude-haiku-4-5-20251001' and 'claude-haiku-4.5' -> 'claude-haiku-4-5'."""
+    m = re.sub(r"\[.*?\]", "", (model or "").strip().lower()).removeprefix("models/")
     m = re.sub(r"@\d{8}$", "", m)
     m = re.sub(r"-v\d+:\d+$", "", m)
-    return re.sub(r"-\d{8}$", "", m)
+    return _DOTTED.sub(r"\1-\2", re.sub(r"-\d{8}$", "", m))
 
 
 def resolve_context(model: str, prices: dict, *, provider: str = "", tier: str = "", region: str = "") -> dict:
@@ -414,6 +434,9 @@ def pricing_label(info: dict) -> str:
     return f"{text} ({mult_s})" if mult_s else text
 
 
+_ALIAS = re.compile(r"(?:-(?:latest|preview|thinking))+$")       # another name for the same model; one with its own entry keeps it
+
+
 def rates(model: str, prices: dict, *, provider: str = "") -> tuple[dict, bool, str]:
     """(rates per million, checked?, the price-table key used)."""
     table = prices["models"]
@@ -421,7 +444,7 @@ def rates(model: str, prices: dict, *, provider: str = "") -> tuple[dict, bool, 
     eff_provider = norm_provider(provider or det_provider)
     if eff_provider != "direct":
         prov_tbl = (prices.get("providers") or {}).get(eff_provider) or {}
-        for k in (model, canonical, normalise(model)):
+        for k in (model, canonical, normalise(model), _ALIAS.sub("", canonical)):
             if k in prov_tbl:
                 r = prov_tbl[k]
                 return r, bool(r.get("checked", True)), f"{eff_provider}/{k}"
@@ -429,7 +452,7 @@ def rates(model: str, prices: dict, *, provider: str = "") -> tuple[dict, bool, 
         if prefixed in table:
             r = table[prefixed]
             return r, bool(r.get("checked", True)), prefixed
-    for key in (model, normalise(model), canonical):
+    for key in (model, normalise(model), canonical, _ALIAS.sub("", canonical)):
         if key in table:
             r = table[key]
             return r, bool(r.get("checked")), key
@@ -464,7 +487,8 @@ def apply_modifiers(r: dict, model: str, prices: dict, *, provider: str = "", ti
         if eff_tier == "fast" and already_fast:
             tier_mult = 1.0
         else:
-            raw_t = tier_mods.get(eff_tier, _DEFAULT_MODIFIERS["tier"].get(eff_tier, 1.0))
+            own = r.get("tiers") if eff_provider == "direct" and isinstance(r.get("tiers"), dict) else {}   # this model's own
+            raw_t = own.get(eff_tier, tier_mods.get(eff_tier, _DEFAULT_MODIFIERS["tier"].get(eff_tier, 1.0)))
             if isinstance(raw_t, dict):
                 tier_mult = float(raw_t.get(vendor, raw_t.get("default", 1.0)))
             else:
@@ -502,6 +526,9 @@ def call_rates(model: str, prices: dict, *, day: str = "", prompt_tokens: int = 
                provider: str = "", tier: str = "", region: str = "") -> tuple[dict, bool, str, dict]:
     """Full per-call rate resolution: model/provider lookup -> dated change -> prompt length -> modifiers."""
     ctx = resolve_context(model, prices, provider=provider, tier=tier, region=region)
+    fast = (prices["models"].get(ctx["canonical"]) or {}).get("fast")
+    if ctx["tier"] == "fast" and fast in prices["models"]:
+        model = fast                                         # its Fast mode has its own price, not a multiple of this one
     r, checked, key = rates(model, prices, provider=ctx["provider"])
     explicit_prov = ctx["provider"] != "direct" and key.startswith(f"{ctx['provider']}/")
     if day:
@@ -547,6 +574,6 @@ def new_input_rate(u: Usage, r: dict) -> float:
     """Average USD per million for the new (not re-read) input of this call."""
     n = u.new_input
     if not n:
-        return r["cache_write_1h"] if u.cache_read else r["input"]
+        return r["input"]
     return (u.fresh_input * r["input"] + u.cache_write_5m * r["cache_write_5m"]
             + u.cache_write_1h * r["cache_write_1h"]) / n

@@ -25,6 +25,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from .names import agent_dir
+
 PYPI_JSON_URL = "https://pypi.org/pypi/sessioncost/json"
 RELEASE_TAG_URL = "https://github.com/kish21/sessioncost/archive/refs/tags/v{version}.zip"
 RELEASE_WHEEL_URL = "https://github.com/kish21/sessioncost/releases/download/v{version}/sessioncost-{version}-py3-none-any.whl"
@@ -112,10 +114,11 @@ CODEX_TIER_FIX = ["-c", "service_tier=flex"]
 
 def _plugin_keys(home: Path) -> list[str]:
     try:
-        plugins = json.loads((home / ".claude" / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
+        plugins = json.loads((agent_dir(".claude", home) / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    return [k for k in (plugins.get("plugins") or {}) if k.startswith("sessioncost@")]
+    found = plugins.get("plugins") if isinstance(plugins, dict) else None
+    return [k for k in found if k.startswith("sessioncost@")] if isinstance(found, dict) else []
 
 
 def plan(home: Path | None = None, exe: str | None = None, here: Path | None = None, which=shutil.which,
@@ -126,8 +129,8 @@ def plan(home: Path | None = None, exe: str | None = None, here: Path | None = N
     from . import __version__
     home = home or Path.home()
     exe = exe or sys.executable
-    here_s = (here or Path(__file__).resolve().parent).as_posix().lower()
-    started = Path(launcher if launcher is not None else sys.argv[0]).name.lower()
+    here_s = str(here or Path(__file__).resolve().parent).replace("\\", "/").lower()
+    started = re.split(r"[\\/]", launcher if launcher is not None else sys.argv[0])[-1].lower()     # a Windows path, on any system
     pin = normalize_version(version) if version else (resolve_latest_version() if resolve else None)
     steps: list[Step] = []
     in_plugin = "/plugins/cache/" in here_s                    # this run is a plugin's own bundled copy
@@ -137,11 +140,13 @@ def plan(home: Path | None = None, exe: str | None = None, here: Path | None = N
             steps.append(Step(f"Update SessionCost (run with npx): run `npx {npx_pkg}` once"))
         elif EDITOR_HOME in Path(exe).as_posix().lower():     # the extension installs the matching one when it updates
             steps.append(Step("SessionCost in your editor updates by itself when the SessionCost extension updates"))
+        elif "/uv/tools/sessioncost/" in Path(exe).as_posix().lower() and which("uv") and resolve and not pin:
+            steps.append(Step("SessionCost was not updated: the newest version could not be looked up. Check the connection and try again"))
         elif "/uv/tools/sessioncost/" in Path(exe).as_posix().lower() and which("uv"):
             target = pinned_tag_url(pin or __version__)
             steps.append(Step("Update SessionCost (installed with the install line)",
-                              [which("uv"), "pip", "install", "--quiet", "--python", exe, "--reinstall-package",
-                               "sessioncost", target]))
+                              [which("uv"), "pip", "install", "--quiet", "--link-mode=copy", "--python", exe,   # copies: see npm/bin
+                               "--reinstall-package", "sessioncost", target]))
         else:
             pip_args = [pinned_spec(pin)] if pin else ["-U", "sessioncost"]
             steps.append(Step("Update SessionCost (installed with pip)",
@@ -159,7 +164,7 @@ def plan(home: Path | None = None, exe: str | None = None, here: Path | None = N
                               "then Update now"))
         steps.append(Step("Claude Code plugin: to get every new version by itself, type /plugin, open Marketplaces, "
                           f"choose {market}, then Enable auto-update"))
-    codex_cache = home / ".codex" / "plugins" / "cache"
+    codex_cache = agent_dir(".codex", home) / "plugins" / "cache"
     if codex_cache.is_dir() and any(codex_cache.glob("*/sessioncost")):
         codex = which("codex")
         steps.append(Step("Codex plugin: fetch the newest version", [codex, "plugin", "marketplace", "upgrade"],
@@ -169,7 +174,8 @@ def plan(home: Path | None = None, exe: str | None = None, here: Path | None = N
     if cursor_plugins.is_dir() and any(cursor_plugins.glob("**/sessioncost")):
         steps.append(Step("Cursor plugin: in Cursor, open Customize, find the marketplace with SessionCost, then Refresh"))
     if not in_plugin:
-        steps.append(Step("Refresh /sessioncost in each agent", [exe, "-m", "sessioncost", "setup"]))
+        steps.append(Step("Refresh /sessioncost in each agent", [exe, "-m", "sessioncost", "setup"],
+                          manual_after=any(s.manual_after for s in steps)))     # with the new version, never the old one
     return steps
 
 
@@ -217,13 +223,13 @@ def copies(home: Path | None = None, exe: str | None = None, here: Path | None =
             found.append(("npx launcher (temporary)" if npx else "Terminal (sessioncost)", out[0].split()[-1], cmd))
     for key in _plugin_keys(home):
         try:
-            entries = json.loads((home / ".claude" / "plugins" / "installed_plugins.json")
+            entries = json.loads((agent_dir(".claude", home) / "plugins" / "installed_plugins.json")
                                  .read_text(encoding="utf-8"))["plugins"][key]
         except (OSError, ValueError, KeyError):
             entries = []
         for e in entries or [{}]:
             found.append(("Claude Code plugin", e.get("version") or "?", e.get("installPath") or key))
-    for d in sorted((home / ".codex" / "plugins" / "cache").glob("*/sessioncost/*")):
+    for d in sorted((agent_dir(".codex", home) / "plugins" / "cache").glob("*/sessioncost/*")):
         if d.is_dir():
             found.append(("Codex plugin", _json_version(d / ".codex-plugin" / "plugin.json") or d.name, str(d)))
     cursor = home / ".cursor" / "plugins"
@@ -231,7 +237,7 @@ def copies(home: Path | None = None, exe: str | None = None, here: Path | None =
         if (v := _json_version(f)) and not any(c[0] == "Cursor plugin" and c[1] == v for c in found):
             found.append(("Cursor plugin", v, str(f.parent.parent)))
     for agent, folder, sub, _ in SKILL_HOMES:      # the /sessioncost skill `setup` wrote into each agent
-        f = home / folder / sub / "sessioncost" / "SKILL.md"
+        f = agent_dir(folder, home) / sub / "sessioncost" / "SKILL.md"
         try:
             m = SKILL_VERSION.search(f.read_text(encoding="utf-8", errors="replace"))
         except OSError:
@@ -245,7 +251,7 @@ def kind(here: Path) -> str:
     """What the running copy is, in the user's words."""
     p = here.as_posix().lower()
     for folder, name in ((".claude", "Claude Code plugin"), (".codex", "Codex plugin"), (".cursor", "Cursor plugin")):
-        if f"/{folder}/plugins/" in p:
+        if f"/{folder}/plugins/" in p or p.startswith(agent_dir(folder).as_posix().lower() + "/plugins/"):
             return name
     if EDITOR_HOME in p:
         return "editor extension"
@@ -280,7 +286,8 @@ def _run_step(st: Step) -> bool:
     """Runs a step, its output shown. A step with a retry runs quietly first: when it fails on the known setting, the
     retry runs (shown) and the first error is never printed; any other failure prints the first try's output."""
     if not st.retry:
-        return subprocess.run(st.argv).returncode == 0
+        # `python -m ...` looks in the current folder first: never in the open project
+        return subprocess.run(st.argv, cwd=str(Path.home()) if st.argv[1:2] == ["-m"] else None).returncode == 0
     first = subprocess.run(st.argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
     said = (first.stdout or "") + (first.stderr or "")
     if first.returncode == 0:
@@ -329,8 +336,9 @@ def run(dry_run: bool = False, version: str | None = None) -> int:
     if dry_run:
         print("\n(dry run: nothing was changed)")
         return 0
-    for argv in later:
-        print("\nSessionCost cannot replace itself while it runs. Close it, then run:\n   " + " ".join(argv) +
+    if later:
+        print("\nSessionCost cannot replace itself while it runs. Close it, then run" + (", one after the other" if later[1:] else "") +
+              ":\n   " + "\n   ".join(" ".join(argv) for argv in later) +
               "\n(If you run that through an agent right after a new release, LiveGuard may pause once for a fresh "
               "release — confirm it or run the command in your own terminal.)")
     print("\nRestart your agent so it picks up the new version.")

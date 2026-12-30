@@ -8,19 +8,17 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import subprocess
 import time
 from pathlib import Path
 
-from .guard_store import _read, _write, home as guard_home
+from .guard_store import _locked, _read, _write, home as guard_home
 
 # Last tested version per agent key: (human label, tested version).
 TESTED_VERSIONS: dict[str, tuple[str, str]] = {
-    "claude": ("Claude Code", "2.1.100"),
-    "codex": ("Codex", "0.120.0"),
+    "claude": ("Claude Code", "2.1.314"),
+    "codex": ("Codex", "0.179.0"),
     "cursor": ("Cursor", "1.1.0"),
-    "copilot": ("Copilot", "1.400.0"),
+    "copilot": ("Copilot Chat", "0.79.0"),      # the VS Code extension; Copilot CLI counts on another scale
     "antigravity": ("Antigravity", "1.20.0"),
 }
 
@@ -68,6 +66,8 @@ def is_newer(installed: str, tested: str) -> bool:
 
 
 def _run_version(cmd: str) -> str:
+    import shutil                  # loaded only here: every hook imports this module, and these two cost ~0.02 s
+    import subprocess
     exe = shutil.which(cmd)
     if not exe:
         return ""
@@ -123,7 +123,7 @@ def detect_versions(home: Path | None = None, *, probe_cli: bool | None = None) 
         if not agent_installed(folder, h):
             continue
         ver = _local_version(agent, h)
-        if not ver and probe_cli:
+        if not ver and probe_cli and agent != "copilot":
             ver = _run_version(_CLI_NAMES[agent])
         if ver:
             found[agent] = ver
@@ -149,17 +149,18 @@ def record_unreadable(agent: str, event: str, reason: str) -> None:
     """Record that an agent's hook ran but sent a message the guard could not read."""
     try:
         p = _health_path()
-        data = _read(p, {})
-        if not isinstance(data, dict):
-            data = {}
-        prev = data.get(agent) if isinstance(data.get(agent), dict) else {}
-        data[agent] = {
-            "at": time.time(),
-            "event": str(event or "unknown"),
-            "reason": str(reason or "unreadable hook payload"),
-            "count": int(prev.get("count") or 0) + 1,
-        }
-        _write(p, data)
+        with _locked(p):
+            data = _read(p, {})
+            if not isinstance(data, dict):
+                data = {}
+            prev = data.get(agent) if isinstance(data.get(agent), dict) else {}
+            data[agent] = {
+                "at": time.time(),
+                "event": str(event or "unknown"),
+                "reason": str(reason or "unreadable hook payload"),
+                "count": int(prev.get("count") or 0) + 1,
+            }
+            _write(p, data)
     except OSError:
         pass
 
@@ -170,10 +171,11 @@ def clear_unreadable(agent: str) -> None:
         p = _health_path()
         if not p.exists():
             return
-        data = _read(p, {})
-        if isinstance(data, dict) and agent in data:
-            del data[agent]
-            _write(p, data)
+        with _locked(p):
+            data = _read(p, {})
+            if isinstance(data, dict) and agent in data:
+                del data[agent]
+                _write(p, data)
     except OSError:
         pass
 
@@ -201,5 +203,31 @@ def hook_warnings(max_age_s: float = HEALTH_MAX_AGE_S) -> list[str]:
 
 
 def compat_warnings(versions: dict[str, str] | None = None, home: Path | None = None) -> list[str]:
-    """All compatibility warnings: newer untested agent versions + unreadable hook payloads."""
-    return [*version_warnings(versions=versions, home=home), *hook_warnings()]
+    """All compatibility warnings: newer untested agent versions + unreadable hook payloads + hooks whose Python is
+    gone."""
+    from . import hook_seen
+    from .cli_setup import dead_hook_warnings
+    return [*version_warnings(versions=versions, home=home), *hook_warnings(), *dead_hook_warnings(home),
+            *hook_seen.warnings(home)]
+
+
+def _check_hook_health(agent: str, raw_event: str, event: str, inp: dict, raw_in: dict) -> None:
+    """Warn if an agent's hook ran but sent no step the guard could read (format changed, #35)."""
+    if agent == "cursor" and not event and raw_event in ("gate", "note"):
+        if raw_in.get("hook_event_name") == "postToolUse" and raw_in.get("tool_name"):
+            return                            # read well: a step whose result comes with a hook of its own
+        record_unreadable(agent, str(raw_in.get("hook_event_name") or raw_event), "unrecognized hook event")
+        return
+    if event not in ("pre", "post", "read"):
+        return
+    tool = str(inp.get("tool_name") or "").strip()
+    ti = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
+    missing = (
+        not tool
+        or (tool == "Bash" and not str(ti.get("command") or "").strip())
+        or (tool == "Read" and not str(ti.get("file_path") or "").strip())
+    )
+    if missing:
+        record_unreadable(agent, event, "missing tool step fields")
+    else:
+        clear_unreadable(agent)

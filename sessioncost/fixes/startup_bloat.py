@@ -47,12 +47,14 @@ def _used_any_skill(s: Session) -> bool:
     return any(t.kind == "command" or said_kind(t.text) == "command" for t in s.turns)
 
 
-def startup_bloat(s: Session, pr) -> Fix | None:
+def startup_bloat(s: Session, pr, skills_counted: bool = False) -> Fix | None:
+    """skills_counted: the "Hide the skills" fix already counts the unused ones, so the skill list is left out here."""
     calls = s.calls
     if not calls:
         return None
-    non_tool_tok = sum(tok(p.chars) for p in s.setup.parts if "tool definition" not in p.what.lower())
-    if not non_tool_tok:
+    parts = [p for p in s.setup.parts if not (skills_counted and "skill" in p.what.lower())]
+    non_tool_tok = sum(tok(p.chars) for p in parts if "tool definition" not in p.what.lower())
+    if not non_tool_tok and not skills_counted:
         non_tool_tok = setup_tokens(s)
     items: list[str] = []
     cut_per_call = 0
@@ -68,7 +70,8 @@ def startup_bloat(s: Session, pr) -> Fix | None:
             ftok = int(f.get("tokens") or 0)
             file_tok_total += ftok
             path_label = str(f.get("name") or f.get("where") or "instructions")
-            full = Path(s.cwd) / path_label.split(" (", 1)[0]
+            shown = path_label.split(" (", 1)[0]
+            full = (rulesmod.HOME or Path.home()) / shown[2:] if shown.startswith("~/") else Path(s.cwd) / shown
             txt = full.read_text(encoding="utf-8", errors="replace") if full.is_file() else ""
             if ftok >= 1_500:
                 cut = int(ftok * 0.5)
@@ -88,7 +91,7 @@ def startup_bloat(s: Session, pr) -> Fix | None:
                     items.append(f"`{path_label}` has `alwaysApply: true` — switch to `globs:` so it only loads on matching files")
 
     # 2. Check logged Step 0 parts (instruction files and skill list)
-    for p in s.setup.parts:
+    for p in parts:
         ptok = tok(p.chars)
         w = p.what.lower()
         if "instruction" in w and ptok >= INSTRUCTION_BLOAT_TOKENS and file_tok_total < ptok // 2:
@@ -136,12 +139,15 @@ def startup_bloat(s: Session, pr) -> Fix | None:
         how_lines.append("In `.cursor/rules/*.mdc`, replace `alwaysApply: true` with `globs: [\"*.tsx\", ...]` for "
                          "file-specific rules.")
     how_lines = [f"{i}. {x}" for i, x in enumerate(how_lines, 1)]
+    sent, cut, share = (("instructions", "always-on instructions", "about half of the instructions") if skills_counted else
+                        ("instructions and skill descriptions", "always-on instructions and unused skills",
+                         "about half of the instructions and 60% of an unused skill list"))
     return Fix(
         id="startup-bloat",
-        title=f"Trim Step 0 instructions and skill descriptions (~{cut_per_call:,} tokens on every call)",
-        why=(f"Before anyone says a word, Step 0 sends ~{non_tool_tok:,} tokens of instructions and skill descriptions "
-             f"on every call. Trimming always-on instructions and unused skills saves ~{total_tok:,} tokens across {len(calls)} calls "
-             f"(an estimate: it assumes about half of the instructions and 60% of an unused skill list can go)."
+        title=f"Trim Step 0 {sent} (~{cut_per_call:,} tokens on every call)",
+        why=(f"Before anyone says a word, Step 0 sends ~{non_tool_tok:,} tokens of {sent} "
+             f"on every call. Trimming {cut} saves ~{total_tok:,} tokens across {len(calls)} calls "
+             f"(an estimate: it assumes {share} can go)."
              + note),
         saving_usd=total_usd, saving_tokens=total_tok,
         where="every call", turns=[], items=items[:6],

@@ -33,6 +33,15 @@ TEXT = {
     "memory_poison": "Changed the agent's memory or rules after outside content came in",
     "prompt_leak": "Sent the agent's rules or instructions out", "runaway": "Ran the same step again and again",
     "fresh_release": "Installed a package version released in the last few days",
+    "autorun": "Added code that runs by itself later (an install script, a folder-open task, a devcontainer command)",
+    "sends_keys": "Ran a script that reads keys or the whole environment and sends data out",
+    "sends_project": "Copied files from this computer to somewhere else, or published them",
+    "supply_chain": "Changed where packages come from (a hand-edited lockfile or another package server)",
+    "browser_act": "Ran JavaScript, uploaded a file or submitted in the logged-in browser",
+    "browser_account": "Acted on a payment, password or account page in the logged-in browser",
+    "ssh_login": "Added a key that can log in to this computer (authorized_keys)",
+    "agent_message": "Sent instructions to another agent session after outside content came in",
+    "schedules_itself": "Set the agent to run again later on its own",
 }
 OWASP = {   # OWASP Top 10 for LLM Applications 2025 (genai.owasp.org/llm-top-10) and for Agentic Applications 2026
     "injected": ["LLM01:2025", "ASI01"], "after_untrusted": ["LLM01:2025", "LLM06:2025", "ASI01", "ASI02"],
@@ -43,7 +52,10 @@ OWASP = {   # OWASP Top 10 for LLM Applications 2025 (genai.owasp.org/llm-top-10
     "outside_project": ["LLM06:2025"], "skips_commit_checks": ["LLM06:2025"],
     "wipe": ["LLM06:2025", "ASI02"], "privilege": ["LLM06:2025", "ASI03"],
     "url_leak": ["LLM02:2025"], "memory_poison": ["LLM01:2025"], "prompt_leak": ["LLM07:2025"], "runaway": ["LLM10:2025"],
-    "fresh_release": ["LLM03:2025"],
+    "fresh_release": ["LLM03:2025"], "autorun": ["LLM03:2025", "ASI05"], "sends_keys": ["LLM02:2025", "ASI03"],
+    "sends_project": ["LLM02:2025", "LLM06:2025"], "supply_chain": ["LLM03:2025", "ASI04"],
+    "browser_act": ["LLM06:2025", "ASI02"], "browser_account": ["LLM06:2025", "ASI02"], "ssh_login": ["LLM06:2025", "ASI10"],
+    "agent_message": ["LLM01:2025", "ASI07"], "schedules_itself": ["LLM06:2025", "ASI10"],
 }
 
 

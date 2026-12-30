@@ -11,7 +11,10 @@ from .codex import _command, _name
 
 
 def _ms(x) -> datetime | None:
-    return datetime.fromtimestamp(x / 1000, tz=timezone.utc) if isinstance(x, (int, float)) and x > 0 else None
+    try:
+        return datetime.fromtimestamp(x / 1000, tz=timezone.utc) if isinstance(x, (int, float)) and x > 0 else None
+    except (ValueError, OverflowError, OSError):          # a time no clock can show
+        return None
 
 
 def _params(t: dict) -> dict:

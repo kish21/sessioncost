@@ -1,12 +1,17 @@
 # Signed release: builds SessionCost on GitHub's servers, signs where every file was built (build provenance), and,
-# only when you tick "publish", uploads it to PyPI with no stored token (trusted publishing). It never runs on its
-# own: start it from the Actions tab (Run workflow). Actions pinned to exact commits. Steps: docs/RELEASING.md.
+# only when you tick "publish", uploads it to PyPI with no stored token (trusted publishing) and attaches the same signed
+# files to the GitHub Release. It never runs on its own: start it from the Actions tab (Run workflow). Actions pinned to
+# exact commits. Steps: docs/RELEASING.md.
 name: Signed release
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Also publish to PyPI (needs the trusted publisher set up on PyPI and your approval)"
+        description: "Also publish to PyPI (needs the trusted publisher set up on PyPI and your approval), then attach the same files to the GitHub Release"
+        type: boolean
+        default: false
+      attach:
+        description: "Only attach the signed files to the GitHub Release, without PyPI (a test release)"
         type: boolean
         default: false
       publish_npm:
@@ -73,6 +78,37 @@ jobs:
           printf '%s\n' "$EXPECTED_SHA256" > "$RUNNER_TEMP/expected.sha256"
           (cd dist && sha256sum -c "$RUNNER_TEMP/expected.sha256")
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+  github-release:
+    # the files PyPI just got, not another build; tools/publish_public.py made the release (tag and notes) before
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.pypi.result == 'success' || (inputs.attach && !inputs.publish)) }}
+    needs: [build, pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write          # to add files to the release
+      attestations: read       # to check their signature first
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Verify artifact SHA-256 digests
+        env:
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          printf '%s\n' "$EXPECTED_SHA256" > "$RUNNER_TEMP/expected.sha256"
+          (cd dist && sha256sum -c "$RUNNER_TEMP/expected.sha256")
+      - name: Verify the signatures, then attach the files
+        run: |
+          for f in dist/*; do gh attestation verify "$f" --repo "$GH_REPO"; done
+          wheel=$(basename dist/*.whl)
+          ver=${wheel#sessioncost-}
+          ver=${ver%%-*}
+          test "$(gh api "repos/$GH_REPO/commits/v$ver" --jq .sha)" = "$GITHUB_SHA" || { echo "The release v$ver is not of this commit."; exit 1; }
+          gh release upload "v$ver" dist/*
   npm:
     if: ${{ inputs.publish_npm && !cancelled() && (needs.pypi.result == 'success' || needs.pypi.result == 'skipped') }}
     needs: [build, pypi]

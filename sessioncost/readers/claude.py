@@ -342,7 +342,8 @@ def _helpers(path: Path) -> list[Helper]:
     out = []
     if not d.is_dir():
         return out
-    for f in sorted(d.glob("*.jsonl")):
+    # a workflow's helpers sit deeper (subagents/workflows/<id>/agent-*.jsonl), beside a journal that is no chat
+    for f in sorted({*d.glob("*.jsonl"), *d.rglob("agent-*.jsonl")}):
         meta = {}
         mf = f.with_suffix(".meta.json")
         if mf.is_file():

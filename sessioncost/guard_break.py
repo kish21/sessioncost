@@ -29,6 +29,10 @@ FAILED = re.compile(r"exit code:?\s*[1-9]|\bnothing to commit\b|\berror: failed 
                     r"\bfatal:|\bhook(?:s)? failed\b", re.I)
 
 
+# our own command that prints the handover steps (fixer.tip, handover_steps.py)
+HANDOVER = re.compile(r"(?:\brun\.py[\"']?|\bsessioncost(?:\.exe)?[\"']?)\s+fix\s+(?:write-handover\b|[^;&|\n]*--only\s+long-chat\b)", re.I)
+
+
 def break_path(sid: str) -> Path:
     return home() / f"{_safe_id(sid)}.break.json"
 
@@ -43,6 +47,15 @@ def _stage(a) -> str:
         return ""
     w = m.group(0).lower()
     return "a push" if "push" in w else "a commit" if "commit" in w else "a pull request"
+
+
+def _handover(a) -> bool:
+    """The agent writes the handover now: the long-chat tip told it to, without waiting for a yes."""
+    from .fixer_store import HANDOVER_NAME
+    if a.kind == "command":
+        from .risk_shell import _no_prose
+        return bool(HANDOVER.search(_no_prose(a.target or "")))
+    return a.kind in ("edit", "write") and re.split(r"[\\/]", a.target or "")[-1].lower() == HANDOVER_NAME.lower()
 
 
 TAIL_BYTES = 1_000_000
@@ -122,6 +135,9 @@ def note(inp: dict) -> None:
     from .fixer_store import long_chat
     size, st = long_chat(), _read(break_path(sid), {})
     ctx = context_now(inp)
+    if 0 < ctx < int(st.get("said_at") or 0):       # smaller than when it was said: the chat was compacted since
+        st = {k: v for k, v in st.items() if k != "said_at"}
+        _write(break_path(sid), st)
     if ctx < size or ctx < int(st.get("said_at") or 0) + size:
         return
     _write(break_path(sid), {**st, "pending": {"what": what, "context": ctx}})
@@ -129,7 +145,8 @@ def note(inp: dict) -> None:
 
 def stop(inp: dict) -> dict | None:
     """Before a step: the agent's first step after a finished stage in a big chat is turned back once, with what to
-    say to the user. A push or pull request finishing the same stage goes through first."""
+    say to the user. A push or pull request finishing the same stage goes through first; a handover being written is
+    what the stop would ask for, so nothing is stopped then."""
     sid = str(inp.get("session_id") or "")
     st = _read(break_path(sid), {}) if sid else {}
     p = st.get("pending")
@@ -143,17 +160,23 @@ def stop(inp: dict) -> dict | None:
     if a.kind == "command" and SAME_STAGE.search(a.target or ""):
         return None
     ctx = int(p.get("context") or 0)
-    _write(break_path(sid), {"said_at": ctx})
+    _write(break_path(sid), {**{k: v for k, v in st.items() if k != "pending"}, "said_at": ctx})
+    if _handover(a):
+        return None
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                    "permissionDecisionReason": reason(inp, str(p.get("what") or "a commit"), ctx)}}
 
 
 def new_message(inp: dict) -> None:
-    """The user wrote again: a stage finished in the last turn is no reason to stop the new task's first step."""
-    sid = str(inp.get("session_id") or "")
+    """The user wrote again, or the answer is finished: a stage finished in the last turn is no reason to stop the new
+    task's first step. Antigravity sends the same message before every model call (`_turn`): that is no new one."""
+    sid, turn = str(inp.get("session_id") or ""), inp.get("_turn")
     st = _read(break_path(sid), {}) if sid else {}
-    if st.get("pending"):
-        _write(break_path(sid), {k: v for k, v in st.items() if k != "pending"})
+    if not sid or (turn and st.get("turn") == turn):
+        return
+    kept = {**{k: v for k, v in st.items() if k not in ("pending", "turn")}, **({"turn": turn} if turn else {})}
+    if kept != st:
+        _write(break_path(sid), kept)
 
 
 def reason(inp: dict, what: str, ctx: int) -> str:
@@ -165,8 +188,9 @@ def reason(inp: dict, what: str, ctx: int) -> str:
     h = handover_file(project).as_posix()
     size = _tok(ctx)
     return (f"SessionCost: a safe point for a new chat. The work so far is saved ({what} just went through), and this "
-            f"chat now sends about {size} tokens with every step. This step was not run. Do not start new work yet: "
-            "reply to the user now, in a few lines: what is done, what is next. Then end your reply with this line, "
+            f"chat now sends about {size} tokens with every step. This step was not run. Do not start new work yet. "
+            "If a SessionCost line with the user's last message already told you to write the handover without waiting for a "
+            "yes: write it now and skip the question below. If not: reply to the user now, in a few lines: what is done, what is next. Then end your reply with this line, "
             f"as written: \"This chat is about {size} tokens, and every next step sends all of it again. Say "
             "**handover** and I write a handover for a new chat, or **continue** to keep going here.\" "
             f"If they say handover: write it at the top of {h} ({ON_TOP}): the goal, what is done, files changed, "

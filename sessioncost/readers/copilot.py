@@ -111,6 +111,12 @@ def describe(name: str, args) -> tuple[str, str, str, str, int]:
     return name, "other", f"used {name}", "", 0
 
 
+def _in_order(calls: list[Call]) -> list[Call]:
+    """By time; as the log has them when a call has no time."""
+    when = [c.ts_last or c.ts_first for c in calls]
+    return sorted(calls, key=lambda c: c.ts_last or c.ts_first) if all(when) else calls
+
+
 def _usage(u: dict) -> Usage:
     inp, read, write = (int(u.get(k) or 0) for k in ("inputTokens", "cacheReadTokens", "cacheWriteTokens"))
     r = u.get("reasoningTokens")
@@ -138,10 +144,12 @@ class CopilotReader:
         last_agent_ts = None
         tools_known = False
         premium = 0.0
+        seen_in: dict[str, int] = {}           # apiCallId -> your newest message then: its turn when the log has no times
 
         def call_for(api: str, agent: str, rts) -> Call:
             c = by_api.get(api)
             if c is None:
+                seen_in[api] = turns[-1].n if turns else 0
                 c = by_api[api] = Call(n=0, msg_id=api, agent=agent, model="", usage=Usage(), ts_first=rts, ts_last=rts)
             return c
 
@@ -233,24 +241,29 @@ class CopilotReader:
                                          "desc": d.get("agentDescription") or "", "type": d.get("agentType") or "helper",
                                          "by": str(d.get("toolCallId") or "")}
         # a reply that never got a usage record (cut off) has no tokens to price, so it is not a call
-        main = sorted([c for c in counted if c.agent == "main"], key=lambda c: c.ts_last or c.ts_first)
-        if any(c.ts_first and (not turns or c.ts_first < turns[0].ts) for c in main) or not turns:
+        main = _in_order([c for c in counted if c.agent == "main"])
+        timed = all(t.ts for t in turns)
+
+        def turn_of(c: Call, among: list[Turn]) -> int:
+            return _turn_at(among, c.ts_first) if timed and c.ts_first else seen_in[c.msg_id]
+
+        if not turns or any(c.ts_first < turns[0].ts if timed and c.ts_first else not seen_in[c.msg_id] for c in main):
             turns.insert(0, Turn(n=0, kind="start", text="(before your first message)"))
         for i, c in enumerate(main, 1):
+            c.turn = turn_of(c, turns)
             c.n, c.msg_id = i, f"main#{i}"
-            c.turn = _turn_at(turns, c.ts_first)
             next(t for t in turns if t.n == c.turn).calls.append(c)
         s.turns = [t for t in turns if t.calls or t.n > 0]
         for aid in dict.fromkeys(c.agent for c in counted if c.agent != "main"):
-            calls = sorted([c for c in counted if c.agent == aid], key=lambda c: c.ts_last or c.ts_first)
+            calls = _in_order([c for c in counted if c.agent == aid])
             info = helpers.get(aid, {})
             for i, c in enumerate(calls, 1):
+                c.turn = turn_of(c, s.turns)
                 c.n, c.agent, c.msg_id = i, "helper:" + aid[:12], f"{aid}#{i}"
-                c.turn = _turn_at(s.turns, c.ts_first)
             parent = owner.get(info.get("by", ""), "main")
             desc = f"{info.get('name', 'helper')}: {info['desc']}" if info.get("desc") else info.get("name", "helper")
             s.helpers.append(Helper(id=aid, description=short(desc, 90), agent_type="helper", calls=calls,
-                                    turn=_turn_at(s.turns, calls[0].ts_first) if calls else 0,
+                                    turn=calls[0].turn if calls else 0,
                                     parent="" if parent == "main" else parent))
         s.title = next((t.text for t in s.turns if t.n > 0), "(no message from you)")
         stamps = [x for c in counted for x in (c.ts_first, c.ts_last) if x] + [t.ts for t in s.turns if t.ts]

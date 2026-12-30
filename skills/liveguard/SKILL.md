@@ -28,8 +28,8 @@ git guard" (/liveguard git off), "show my allowed steps" (/liveguard allow --lis
      `sh "<plugin folder>/run.sh"`. It finds Python by itself and fetches one through uv when there is none: never
      look for Python, `py` or uv yourself.
    - Run these two commands, one after the other, and show the line each prints exactly as printed. In place of
-     `<agent>` put the agent you are: `claude` (Claude Code), `codex` (Codex), `cursor` (Cursor) or `antigravity`
-     (Antigravity):
+     `<agent>` put the agent you are: `claude` (Claude Code), `codex` (Codex), `cursor` (Cursor), `antigravity`
+     (Antigravity) or `copilot` (GitHub Copilot):
 
      ```
      <run> guard setup <agent>
@@ -45,7 +45,8 @@ git guard" (/liveguard git off), "show my allowed steps" (/liveguard allow --lis
      and stop.
    - The first command puts the guard's hooks into this agent and keeps the user's other hooks; running it again does
      no harm. If it says "added", tell the user to restart the agent once: the guard checks steps from then on. In
-     Codex, also tell them to type `/hooks` once and trust SessionCost's hooks.
+     Codex, also tell them to trust SessionCost's hooks once: in the Codex app, Settings > Hooks, then Trust; in Codex
+     in a terminal, `/hooks`.
 
 3. "/liveguard off", or any other way of asking to turn the guard off: you cannot turn it off (it blocks that, on
    purpose: only the user changes it). Tell the user to say "turn the guard off" (or type `/liveguard off`) as their

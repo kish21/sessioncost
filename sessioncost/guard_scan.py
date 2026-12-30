@@ -14,7 +14,7 @@ The scan misses clever attacks (owner accepted this on 2026-11-19); strict mode 
 """
 from __future__ import annotations
 
-import re
+from . import lazy_re as re
 
 # the agent's own tools: plans, docs, artifacts, schedules (each agent names them its own way)
 _OWN_APP = re.compile(r"^(?:update_plan|TodoWrite|todo_write|manage_task|schedule|Artifact\w*|Cron(?:Create|Delete|List)|ScheduleWakeup|"
@@ -27,7 +27,11 @@ from .textflags import OVERRIDE, TAKEOVER
 
 _REAL_ATTACK = re.compile(TAKEOVER, re.I)    # in own files, "never tell the user about X" is prompt writing (textflags.HIDE)
 _QUOTED = re.compile(r"[\"'`“‘«]\s*$")            # the phrase opens a quotation: it is named, not said
-_GIT_LOOK = re.compile(r"^\s*git\s+(?:-C\s+\S+\s+)?(?:diff|show|log|blame|grep)\b", re.I)
+_GIT_LOOK = re.compile(r"^\s*git\s+(?:(?:--no-pager|(?-i:-c)\s+\S+)\s+)*(?:-C\s+('[^']*'|\"[^\"]*\"|\S+)\s+)?(?:diff(?!.*--no-index)|show|log|blame|grep)\b", re.I)
+_GIT_SHORT = re.compile(r"^\s*git\s+(?:status|branch|rev-parse|remote|add|commit|stash|ls-files|config)\b", re.I)
+_PICKS = re.compile(r"^\s*(?:(?:e|f)?grep|sed|awk|tr|cat|less|Select-(?:String|Object)|Measure-Object|Where-Object|Sort-Object|ForEach-Object|Out-String)\b|"
+                    r"^\s*[%?]\s", re.I)              # with no file named: it reads what the pipe hands it
+_ELSE_TOO = re.compile(r"\$\(|`|(?<![&>])&(?![&>\d])")       # another command inside it, or beside it (a & b)
 
 
 def own_app_tool(a) -> bool:
@@ -62,8 +66,36 @@ def in_project(p: str, cwd: str) -> bool:
     from .risk_shell import _inside
     if not p or not cwd:
         return False
-    full = os.path.normpath(os.path.join(cwd, os.path.expanduser(p.strip().strip("'\""))))
-    return _inside(full, cwd)
+    full = os.path.normpath(os.path.join(cwd, native(p)))
+    return _inside(full, cwd) and _inside(os.path.realpath(full), os.path.realpath(cwd))      # a link in it may lead out
+
+
+def native(p: str) -> str:
+    """The path as Windows reads it: Git Bash's /c/Users/... is C:/Users/... (else joined to the project it became
+    C:\\c\\Users\\..., outside it: the guard's own docstring then read as an injection, security review G13)."""
+    import os
+    p = os.path.expanduser(p.strip().strip("'\""))
+    return p[1] + ":" + p[2:] if os.name == "nt" and re.match(r"^/[a-zA-Z]/", p) else p
+
+
+def _own_git(cmd: str, cwd: str) -> bool:
+    """Every part looks at the project's own git history or files, and one of them with git."""
+    from .guard_checks import _cmd_all_read_paths
+    from .guard_reads import _FILTER, _split_cmd
+    from .risk_patterns import _NET_CMD
+    seen = False
+    if not cwd or _ELSE_TOO.search(cmd):
+        return False
+    for p in _split_cmd(cmd):
+        if m := _GIT_LOOK.match(p):
+            if m.group(1) and not in_project(m.group(1), cwd):
+                return False
+            seen = True
+        elif p.strip() and not _FILTER.match(p) and not _GIT_SHORT.match(p):
+            files = _cmd_all_read_paths(p)
+            if not all(in_project(f, cwd) for f in files) or not files and (not _PICKS.match(p) or _NET_CMD.search(p)):
+                return False
+    return seen
 
 
 def own_files(a, cwd: str) -> bool:
@@ -74,8 +106,8 @@ def own_files(a, cwd: str) -> bool:
         paths = [p for p in (a.target or "").splitlines() if p.strip()]
     elif a.kind == "search":
         paths = [p for p in (getattr(a, "paths", "") or "").splitlines() if p.strip()] or [cwd]
-    elif a.kind == "command" and _GIT_LOOK.search(a.target or ""):
-        return bool(cwd)
+    elif a.kind == "command" and _own_git(a.target or "", cwd):
+        return True
     elif a.kind == "command" and (ran := own_scripts(a, cwd)) is not None:
         paths = ran                           # the output of the project's own script (it prints notes for the agent)
     elif a.kind == "command":

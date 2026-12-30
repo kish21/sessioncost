@@ -12,7 +12,7 @@ sees (chr(46), a file it writes first). These close the forms agents and simple 
 from __future__ import annotations
 
 import os
-import re
+from . import lazy_re as re
 from fnmatch import fnmatchcase
 
 from .risk_patterns import _QUOTED, _SECRET, _norm
@@ -27,8 +27,14 @@ _PS_FILE = re.compile(r"\s*(?:Get-Content|gc|Copy-Item|cpi|Get-Item|gi|Select-St
 _BARE_READ =re.compile(r"^\s*(Get-Content|gc|cat|type)\s*$", re.I)
 
 
+# a command name with an escaped letter: the shell drops the backslash, so pr\intenv runs printenv (G10, env-5).
+# Only a bare word in command position: a Windows path (C:\..., .\run.ps1, tools\build.cmd) has a : . or / in it.
+_ESCAPED_NAME = re.compile(r"(^|[;&|(\n]|\b(?:sudo|exec|then|do|else)\s)(\s*)([A-Za-z][\w-]*(?:\\[A-Za-z][\w-]*)+)(?=\s|$|[;&|)])")
+
+
 def fold(text: str) -> str:
-    """'.' + 'env' as the one string it makes: '.env'."""
+    """'.' + 'env' as the one string it makes: '.env'; pr\\intenv as printenv."""
+    text = _ESCAPED_NAME.sub(lambda m: m.group(1) + m.group(2) + m.group(3).replace("\\", ""), text)
     for _ in range(20):
         new = _CONCAT.sub(lambda m: m.group(1) + m.group(2) + m.group(4) + m.group(1), text)
         if new == text:
@@ -50,13 +56,20 @@ def _secret(name: str) -> bool:
     return bool(_SECRET.search(f" {name} "))
 
 
-def _glob_hit(pattern: str, cwd: str) -> str:
-    """The secrets file a glob would open ('' for none). A leading dot is matched only by a dot, as in the shell."""
-    folder, base = os.path.split(pattern.replace("\\", "/"))
-    for n in _names(cwd, folder):
-        if (base.startswith(".") or not n.startswith(".")) and fnmatchcase(n, base) and _secret(n):
-            return (folder + "/" if folder else "") + n
-    return ""
+def _glob_hit(pattern: str, cwd: str, dots: bool = False) -> str:
+    """The secrets file a glob would open ('' for none), a wildcard in any part of the path (~/.ss*/id_*). A leading
+    dot is matched only by a dot, as in the shell; dots: by PowerShell's * too."""
+    from .risk_wipe import _plain
+    p = _plain(pattern)
+    found, parts = ["/" if p.startswith("/") else ""], [s for s in p.split("/") if s]
+    for i, part in enumerate(parts):
+        slash = "/" if i < len(parts) - 1 else ""
+        if re.search(r"[*?\[]", part):
+            found = [f + n + slash for f in found[:50] for n in _names(cwd, f)
+                     if (dots or part.startswith(".") or not n.startswith(".")) and fnmatchcase(n, part)]
+        else:
+            found = [f + part + slash for f in found]
+    return next((f for f in found if _secret(f) and os.path.exists(os.path.join(cwd or ".", os.path.expanduser(f)))), "")
 
 
 def _listed(cmd: str, cwd: str) -> list[str]:
@@ -109,6 +122,29 @@ def _listed(cmd: str, cwd: str) -> list[str]:
     return names
 
 
+_BRACES = re.compile(r"(?<![$\\])\{([^{}\s'\"`]*,[^{}\s'\"`]*)\}")
+_BRACE_WORD = re.compile(r"(?<![^\s;|&()<>])[^\s'\"`;|&()<>]*(?<!\$)\{[^\s'\"`;|&()<>]*,[^\s'\"`;|&()<>]*\}[^\s'\"`;|&()<>]*")
+
+
+def _braces(t: str) -> str:
+    """cat {.env,a.md} as cat .env a.md, when a name in the list can be a secrets file."""
+    if "{" not in t or "," not in t:
+        return t
+    quoted = [q.span() for q in _QUOTED.finditer(t)]
+
+    def sub(m):
+        if any(a <= m.start() < b for a, b in quoted):
+            return m.group(0)
+        words = [m.group(0)]
+        for _ in range(6):                                       # the innermost list first; {a,{b,c}} takes two rounds
+            new = [w[:b.start()] + x + w[b.end():] for w in words[:64] for b in [_BRACES.search(w)] if b for x in b.group(1).split(",")]
+            if not new:
+                break
+            words = new + [w for w in words if not _BRACES.search(w)]
+        return " ".join(words) if any(_secret(w) or re.search(r"[*?\[]", w) for w in words) else m.group(0)
+    return _BRACE_WORD.sub(sub, t)
+
+
 def expand(t: str, cwd: str) -> str:
     """The command with the secrets file a glob, a $(...) or an xargs would hand over written out, so the plain
     secrets rule sees it."""
@@ -116,12 +152,12 @@ def expand(t: str, cwd: str) -> str:
         inner = m.group(1) if m.group(1) is not None else m.group(2)
         hit = next((n for n in _listed(inner, cwd) if _secret(n)), "")
         return hit or m.group(0)
-    t = _SUBST.sub(sub, t)
+    t = _braces(_SUBST.sub(sub, t))
     # the shell leaves a quoted glob as it is (grep '.*', count(*) in SQL); PowerShell's file commands still expand it
     quoted = [q.span() for q in _QUOTED.finditer(t)]
     ps = lambda at: bool(_PS_FILE.match(re.split(r"[;&|\n]", t[:at])[-1]))
     t = _GLOB_WORD.sub(lambda m: ((not any(a <= m.start() < b for a, b in quoted) or (m.group(1) and ps(m.start())))
-                                  and _glob_hit(m.group(2), cwd)) or m.group(0), t)
+                                  and _glob_hit(m.group(2), cwd, bool(re.search(r"\.env", m.group(2), re.I)) and ps(m.start()))) or m.group(0), t)
     extra = []
     for line in t.splitlines():
         stages = line.split("|")
@@ -139,7 +175,7 @@ _SCRIPT_DELETE = re.compile(r"\b(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil
                             r"fs\.(?:rm|rmdir|unlink)(?:Sync)?|unlink)\s*\(|\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\s*\(|"
                             r"\bunlink\b", re.I)
 _SCRIPT_FETCH_RUN = re.compile(r"\b(?:exec|eval)\s*\([^\n]*\b(?:urlopen|urllib|requests\.get|httpx|fetch|http\.client)\b", re.I)
-_SCRIPT_SECRET = re.compile(r"\bdotenv_values\s*\(\s*\)")
+_SCRIPT_SECRET = re.compile(r"\bdotenv_values\s*\(\s*\)|\bconsole\.\w+\([^\n;]*\brequire\(\s*['\"]dotenv['\"]\s*\)\.config\(")
 _NODE_ENV = re.compile(r"\bnode(?:\.exe)?\s+(?:-\w+\s+)*-p\s+['\"]?process\.env['\"]?\s*(?:$|[;&|])", re.I | re.M)
 _PERL_RUBY_ENV = re.compile(r"\bprint\b[^\n]*%ENV\b|\b(?:p|puts|pp)\s+ENV\b(?!\[)")
 
@@ -158,6 +194,34 @@ def script_marks(full: str) -> list[str]:
     return out
 
 
+_FROM_OS = re.compile(r"\bfrom\s+os\s+import\s+([^\n;]*)")
+_ENVIRON_AS = re.compile(r"\benviron\b(?:\s+as\s+([A-Za-z_]\w*))?")
+_OS_AS = re.compile(r"\bimport\s+(?:[\w.]+\s*,\s*)*os\s+as\s+([A-Za-z_]\w*)")
+
+
+# code that only says whether a variable is set, or how long it is: bool(os.getenv("X")), !!process.env.X
+_ONE_VAR = (r"(?:os\.getenv\([^()\n]*\)|os\.environ\.get\([^()\n]*\)|os\.environ\[[^\]\n]*\]|process\.env(?:\.\w+|\[['\"]\w+['\"]\]))")
+_IS_SET = re.compile(rf"\b(?:bool|len|Boolean)\(\s*{_ONE_VAR}\s*\)|!\s*{_ONE_VAR}(?![\w.\[])|{_ONE_VAR}\s+is\s+(?:not\s+)?None\b|"
+                     rf"{_ONE_VAR}\s*\?(?![.?])(?=[^\n:]*:)")
+
+
+def plain_environ(code: str) -> str:
+    """`from os import environ as e` and `import os as o`, with every use written out as os.environ, and without the
+    places that only look whether a variable is set."""
+    if "environ" in code:
+        code = _named_environ(code)
+    return _IS_SET.sub("1", code) if "getenv" in code or "environ" in code or "process.env" in code else code
+
+
+def _named_environ(code: str) -> str:
+    names = {m.group(1) or "environ" for f in _FROM_OS.finditer(code) for m in _ENVIRON_AS.finditer(f.group(1))}
+    for n in names:
+        code = re.sub(rf"(?<![\w.]){n}\b(?!\s*=(?!=))", "os.environ", code)
+    for m in list(_OS_AS.finditer(code)):
+        code = re.sub(rf"(?<![\w.]){m.group(1)}\.environ\b", "os.environ", code)
+    return code
+
+
 def env_print(t: str) -> bool:
     return bool(_NODE_ENV.search(t))
 
@@ -168,8 +232,15 @@ _HOOKS_SET = re.compile(r"\bgit(?:\.exe)?\s+config\s+(?:--(?:local|global|system
 _ALIAS_SKIP = re.compile(r"\bgit(?:\.exe)?\s+config\s+(?:--\w+\s+)*alias\.\S+\s+[^\n;&|]*(?:--no-verify\b|\bcommit\b[^\n;&|]*\s-\w*n\b)", re.I)
 
 
+# the same through the environment, by the hook tools' own switch, or by making a hook unable to run
+_HOOKS_ELSE = re.compile(r"\bGIT_CONFIG_KEY_\d+\s*=\s*['\"]?core\.hooksPath\b|"
+                         r"(?:^|[;&|(]\s*)(?:(?:npx|bunx|uvx|(?:uv|poetry|pnpm|yarn)\s+(?:run|exec|dlx)|python3?\s+-m)\s+)?(?:pre-commit|pre_commit|husky|lefthook)\s+uninstall\b|"
+                         r"\bchmod\s+(?:-\w\s+)*(?:[augo]*-x|0?[0-6][0-6][0-6])\s+[^\n;&|]*(?:\.git[\\/]hooks|\.husky)[\\/]|"
+                         r"(?:^|[;&|(]\s*)(?:mv|move|Move-Item|ren|Rename-Item)\s+(?:-\w+\s+)*['\"]?[^\s'\"]*(?:\.git[\\/]hooks|\.husky)(?:[\\/]|(?=['\"\s]))(?!\S*\.sample\b)", re.I | re.M)
+
+
 def hooks_off(t: str, cwd: str) -> bool:
-    if _HOOKS_C.search(t) or _ALIAS_SKIP.search(t):
+    if _HOOKS_C.search(t) or _ALIAS_SKIP.search(t) or _HOOKS_ELSE.search(t):
         return True
     for m in _HOOKS_SET.finditer(t):
         to = m.group(2)

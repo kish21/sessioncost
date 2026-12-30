@@ -14,6 +14,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+# your own words for "stay out of node_modules" (_plain turns _ into a space)
+_OWN_IGNORE = re.compile(r"\b(?:never|don'?t|do not|avoid|skip|ignore)\b(?:(?!\. )[^;]){0,60}(?:node modules|\bvenv\b|pycache)")
 # (rule text, the fixes that show a chat needed it, key phrases that mean the rule is there in other words)
 RULES = [
     ("When the next step is clear, go ahead without asking me to confirm. Tell me what you did afterwards.",
@@ -51,6 +53,11 @@ RULES = [
     ("When starting a helper agent, pass the relevant file excerpts or facts in its task prompt so it does not "
      "re-read files you already read.", ["helper-rereads"],
      ["pass the relevant file excerpts", "does not re-read files you already read"]),
+    ("Never read or search installed or generated folders (node_modules, .venv, __pycache__, coverage, build output) "
+     "unless I ask for one.", ["ignore-folders"],
+     ["they hold installed or generated files", "installed or generated folders", _OWN_IGNORE]),
+    ("Run tests quietly and show only the failures (`pytest -q --tb=short`, or the quiet reporter of your test runner).",
+     ["verbose-tests"], ["run tests quietly", "pytest -q", "show only the failures", "show only failures"]),
 ]
 
 HOME: Path | None = None  # the home folder to look in (tests set it); None = your own
@@ -69,7 +76,7 @@ def files(agent: str, project: str, home: Path | None = None) -> list[tuple[str,
         "copilot-vscode": [".github/copilot-instructions.md", "AGENTS.md"],
     }.get(agent, [])
     personal = {"claude-code": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "antigravity": ".gemini/GEMINI.md",
-                "copilot": ".copilot/copilot-instructions.md"}
+                "copilot": ".copilot/copilot-instructions.md", "copilot-vscode": ".copilot/copilot-instructions.md"}
     out = [(name, p / name) for name in own] if p else []
     if p and agent == "cursor":
         out += [(f".cursor/rules/{f.name}", f) for f in sorted((p / ".cursor" / "rules").glob("*.mdc"))]
@@ -101,6 +108,10 @@ def _rule_scope(text: str) -> tuple[str, bool]:
     return "always", True
 
 
+def _has(plain: str, key) -> bool:
+    return bool(key.search(plain)) if isinstance(key, re.Pattern) else _plain(key) in plain
+
+
 def check(agent: str, project: str, home: Path | None = None) -> dict:
     """Which recommended rules are in the instruction files, and how big those files are. No file text is kept."""
     found = []
@@ -118,7 +129,7 @@ def check(agent: str, project: str, home: Path | None = None) -> dict:
     rules = []
     for text, ids, keys in RULES:
         where = next((name for name, plain, _, _, _, _ in found
-                      if _plain(text) in plain or any(_plain(k) in plain for k in keys)), None)
+                      if _plain(text) in plain or any(_has(plain, k) for k in keys)), None)
         rules.append({"text": text, "ids": ids, "in_file": where,
                       "file_changed": next((c for n, _, _, c, _, _ in found if n == where), None)})
     return {"rules": rules, "files": [{"name": n, "tokens": t, "changed": c, "scope": s, "every_call": e}

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import __version__, locate, prices as pricemod, readers, report, zfile
 from .analyse import analyse
+from .guard_store import _again
 from .readers import cursor
 from .cli_setup import SKILL_HOMES, agent_installed, claude_plugin_installed, cmd_setup, fix_hooks  # noqa: F401
 from .names import GUARD_CMD
@@ -44,6 +45,17 @@ def tokens(n: float) -> str:
     return f"{n / 1e3:.0f}k" if n >= 1000 else f"{n:.0f}"
 
 
+def top_fix(a: dict) -> str:
+    fixes = a.get("fixes") or []
+    todo = [f for f in fixes if not _applied_since(a, f["id"])]
+    if todo:
+        f = todo[0]
+        return (f"Top fix: {f['title']} · {tokens(f['saving_tokens'])} fewer tokens sent · "
+                f"saves {money(f['saving_usd'])} (measured from this session)")
+    return "Top fix: all of them were already applied after this chat started" if fixes else \
+        "Top fix: none of the built-in checks fired"
+
+
 def _applied_since(a: dict, fix_id: str) -> bool:
     """`sessioncost fix` applied this fix after the chat started: its waste is from before, not a to-do (the report's
     card says the same). Applied before the chat started and here again: it came back, still a to-do."""
@@ -71,15 +83,7 @@ def summary(a: dict, path: Path | None) -> str:
         text = top["text"] if len(top["text"]) <= 50 else top["text"][:49] + "…"
         lines.append(f"Heaviest turn: #{top['n']} “{text}” · {tokens(sent)} tokens sent ({sent / t['sent']:.0%}) · "
                      f"{money(top['usd'] + top['helper_usd'])}")
-    todo = [f for f in a["fixes"] if not _applied_since(a, f["id"])]
-    if todo:
-        f = todo[0]
-        lines.append(f"Top fix: {f['title']} · {tokens(f['saving_tokens'])} fewer tokens sent · "
-                     f"saves {money(f['saving_usd'])} (measured from this session)")
-    elif a["fixes"]:
-        lines.append("Top fix: all of them were already applied after this chat started")
-    else:
-        lines.append("Top fix: none of the built-in checks fired")
+    lines.append(top_fix(a))
     for v in a.get("fix_verify") or []:
         lines.append(f"Fixed earlier: {v}")
     if mo.get("range") and mo.get("export_partial"):
@@ -241,7 +245,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
             f.write(text)
-        os.replace(tmp, path)
+        _again(lambda: os.replace(tmp, path))       # two reports at once: the shared page is in use for a moment
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -316,6 +320,15 @@ def cmd_fix(argv: list[str]) -> int:
         code, msg = fixer.learn(la.what, la.rule, project, agent=la.agent or newest_agent(project))
         print(msg)
         return code
+    if argv[:1] == ["rules"]:      # "add all the rules": every recommended rule the agent's file does not have yet
+        from . import fixer_rules
+        return fixer_rules.main(argv[1:], newest_agent)
+    if argv[:1] == ["write-handover"]:     # "write a handover", in a chat of any length
+        from . import handover_steps
+        return handover_steps.main(argv[1:], newest_agent)
+    if argv[:1] == ["handover-archive"]:   # the older handovers; --delete only after the user's yes (SKILL.md)
+        from . import handover_archive
+        return handover_archive.main(argv[1:])
     if argv[:1] in (["fresh-chat"], ["open-chat"]):   # a fresh chat after the handover (fresh_chat.py)
         from . import fresh_chat
         return fresh_chat.main(argv)
@@ -356,7 +369,10 @@ def cmd_fix(argv: list[str]) -> int:
     project = fixer.project_path(args.project or os.getcwd())     # as given: the key itself follows links
     if args.handover:
         h = fixer.find_handover(project)
-        print(h.as_posix() if h else f"No handover for {project} yet: a long chat gets one from `sessioncost fix`.")
+        if h and h == fixer.handover_file(project):   # the file then holds the newest handover only
+            from .handover_archive import move_old
+            move_old(project)
+        print(h.as_posix() if h else f'No handover for {project} yet: say "write a handover" in a chat to get one.')
         return 0 if h else 1
     if args.undo:
         code, msg = fixer.undo(project)
@@ -478,6 +494,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["totals"]:      # totals across every chat by project, team, agent, model, week + budgets + CSV
         from . import totals
         return totals.main(argv[1:])
+    if argv[:1] == ["startup"]:     # what a new chat here sends before you say a word (startup.py)
+        from . import startup
+        return startup.main(argv[1:])
     if argv[:1] == ["week"]:        # weekly summary across all chats: top 3 wastes, fixes, week-over-week trend
         from . import week
         return week.main(argv[1:])
@@ -545,19 +564,21 @@ def main(argv: list[str] | None = None) -> int:
               "a sandbox (Codex does), allow it to write to that folder and run this again.", flush=True)
         return 3
     if args.live:                  # after an answer, in the background: the to-do list for the next reply
-        from . import fixer
+        from . import fixer, update_notice
         if fixer.auto_on():
             fixer.write_note(a, a["fix_project"] or os.getcwd())
+            update_notice.check()          # at most once a day: is a newer SessionCost out?
         return 0
     if args.sarif:
         from . import sarif
-        Path(args.sarif).write_text(json.dumps(sarif.build(a, path), indent=1, ensure_ascii=False), encoding="utf-8")
+        from .whole_write import write_whole
+        write_whole(Path(args.sarif), json.dumps(sarif.build(a, path), indent=1, ensure_ascii=False))
     if args.json:
         print(json.dumps(a, indent=1, ensure_ascii=False, default=str))
         return 0
-    from .status import block      # what SessionCost is doing, before any number (NEXT-SESSION item 7)
+    from .status import block      # what SessionCost is doing, before any number
     print(block(a, a.get("fix_project") or os.getcwd()))
-    print(f"Report: {Path(out).as_posix()}" if args.brief else summary(a, out))
+    print(f"{top_fix(a)}\nReport: {Path(out).as_posix()}" if args.brief else summary(a, out))
     if args.sarif:
         print(f"SARIF: {args.sarif}")
     gone, freed = a.get("reports_trimmed") or (0, 0)

@@ -172,11 +172,12 @@ def describe(p: dict) -> tuple[str, str, str, str, int]:
                 short(text, 200), 0
         if len(cmds) == 1:
             return (name,) + _command(name, cmds[0]) + (0,)
+        cmds = [c for c in cmds if c.strip()] or [""]
         reads = [_reads(c) for c in cmds]
         if all(reads):
             files = [f for r in reads for f in r]
             return name, "read", _read_label(files), "\n".join(files), 0
-        return name, "command", f"ran {len(cmds)} commands: `{short(cmds[0].splitlines()[0], 60)}`, …", \
+        return name, "command", f"ran {len(cmds)} commands: `{short(cmds[0].strip().split(chr(10))[0], 60)}`, …", \
             "\n".join(cmds), 0
     if name == "apply_patch":
         return _patch(name, text if not args else str(args.get("input") or args.get("patch") or ""))
@@ -380,6 +381,10 @@ class CodexReader:
                     th.model = str(p["model"])
                 if p.get("service_tier"):
                     th.service_tier = str(p["service_tier"]).strip().lower()
+            elif pt == "thread_settings_applied":            # newer Codex: Fast mode is said here ("default" turns it off)
+                now = p.get("thread_settings")
+                if isinstance(now, dict) and "service_tier" in now:
+                    th.service_tier = str(now["service_tier"] or "").strip().lower()
             elif t == "world_state" and top and not turns:
                 skills = ((p.get("state") or {}).get("host_skills") or {}).get("body")
                 if skills and not any(x.what == "skill list" for x in setup.parts):

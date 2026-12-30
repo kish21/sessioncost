@@ -106,6 +106,11 @@ def src(c: Call, a) -> tuple:
     return ("result", c.agent, c.n, a.id)
 
 
+def compacted(before: Call, c: Call) -> bool:
+    """Was the chat compacted between these two calls? What it sends dropped by more than 60%."""
+    return before.usage.context > 20_000 and c.usage.context < before.usage.context * 0.4
+
+
 class Ledger:
     """A check's claims (model.Claim), call by call; its saving is their sum."""
 
@@ -117,8 +122,10 @@ class Ledger:
 
     def carry(self, source: tuple, tokens: int, later: list[Call], pr, first_new: bool = True, turn=None):
         """`tokens` of text sent again by each later call: as new input on the first (unless not `first_new`), from
-        the cache after that."""
+        the cache after that. Ends where the chat was compacted: the text is no longer in it."""
         for k, lc in enumerate(later):
+            if k and compacted(later[k - 1], lc):
+                break
             r = pr.rates(lc)
             rate = pricemod.new_input_rate(lc.usage, r) if k == 0 and first_new else r["cache_read"]
             self.add(source, lc, tokens, tokens * rate / 1e6, turn=turn)
@@ -140,9 +147,11 @@ class Ledger:
 
 
 def first_and_cached(tokens: int, calls: list[Call], pr) -> float:
-    if not calls or tokens <= 0:
-        return 0.0
-    r0 = pr.rates(calls[0])
-    usd = tokens * pricemod.new_input_rate(calls[0].usage, r0) / 1e6
-    usd += sum(tokens * pr.rates(c)["cache_read"] / 1e6 for c in calls[1:])
+    """What these tokens at the front of every call cost: from the cache as far as the call read from it, the rest as new
+    input, and never more than the call paid for."""
+    usd = 0.0
+    for c in calls if tokens > 0 else []:
+        r, u = pr.rates(c), c.usage
+        from_cache = min(tokens, u.cache_read)
+        usd += (from_cache * r["cache_read"] + min(tokens - from_cache, u.new_input) * pricemod.new_input_rate(u, r)) / 1e6
     return usd

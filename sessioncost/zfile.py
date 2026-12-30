@@ -64,7 +64,33 @@ def open_text(path: Path) -> IO[str]:
                 raise
     except Exception as e:             # a broken file must not stop the others
         raise OSError(f"{path.name}: {e}") from e
-    return io.TextIOWrapper(stream, encoding="utf-8", errors="replace")
+    return io.TextIOWrapper(io.BufferedReader(_Unpacked(stream, path.name), 1 << 16), encoding="utf-8", errors="replace")
+
+
+class _Unpacked(io.RawIOBase):
+    """The unpacked bytes. A file cut in the middle ends there and keeps what came before; one that gives nothing is an OSError."""
+
+    def __init__(self, stream, name: str):
+        self._stream, self._name, self._some = stream, name, False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, into) -> int:
+        try:
+            data = self._stream.read(len(into))
+        except Exception as e:                # each library has its own error for a broken file
+            if self._some:
+                return 0
+            raise OSError(f"{self._name}: {e}") from e
+        self._some = self._some or bool(data)
+        into[:len(data)] = data
+        return len(data)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._stream.close()
+        super().close()
 
 
 def zstd_hint() -> str:

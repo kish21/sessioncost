@@ -27,17 +27,16 @@ BAR = ('<div id="sc-live" style="position:fixed;top:10px;right:12px;z-index:9999
 
 def log_version(args) -> str:
     """Changes whenever the newest chat's log does (a new answer, or a new chat)."""
-    path = cli.find_session(args, "last")
-    try:
-        st = path.stat() if path else None
-    except OSError:
-        st = None
-    return f"{path}|{st.st_mtime_ns}|{st.st_size}" if st else "none"
+    from .summary_cache import session_file_key      # a file, or a Cursor chat inside its database
+    key = session_file_key(cli.find_session(args, "last"))
+    return "|".join(map(str, key)) if key else "none"
 
 
 def add_bar(html: str, when: str, version: str = "") -> str:
     import json
     bar = BAR.format(when=when, version=json.dumps(version).replace("<", "\\u003c"), ms=CHECK_S * 1000)
+    # only the page served here may ask, and only this server: is there something new?
+    html = html.replace("content=\"default-src 'none';", "content=\"default-src 'none'; connect-src 'self';", 1)
     m = re.search(r"<body[^>]*>", html, re.I)
     return html[:m.end()] + bar + html[m.end():] if m else bar + html
 
@@ -84,10 +83,11 @@ def make_server(args, port: int = 0, token: str | None = None) -> tuple[Threadin
                 return self.send(404, "No chat found for this project yet.")
             try:
                 a, out = cli.build(path, args)
+                text = out.read_text(encoding="utf-8")
             except (readers.NotSupported, ValueError, OSError) as e:
                 return self.send(500, f"sessioncost: {e}")
             import time
-            self.send(200, add_bar(out.read_text(encoding="utf-8"), time.strftime("%H:%M:%S"), version),
+            self.send(200, add_bar(text, time.strftime("%H:%M:%S"), version),
                       "text/html; charset=utf-8")
 
         def do_POST(self):

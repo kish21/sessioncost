@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ..model import Call, Fix, Session
 from .big_results import big_result_action_ids
-from .common import Ledger, short_target, src, tok, turns_where
+from .common import Ledger, compacted, short_target, src, tok, turns_where
 
 MIN_RESULT_TOKENS = 1_000
 MIN_STALE_CALLS = 10
@@ -13,8 +13,7 @@ MIN_STALE_CARRY_TOKENS = 20_000
 def _compaction_after(calls: list[Call], start: int) -> int:
     """Index of the last call before a compaction (context drop > 60%), or len(calls) - 1."""
     for j in range(start + 1, len(calls)):
-        prev_ctx = calls[j - 1].usage.context
-        if prev_ctx > 20_000 and calls[j].usage.context < prev_ctx * 0.4:
+        if compacted(calls[j - 1], calls[j]):
             return j - 1
     return len(calls) - 1
 

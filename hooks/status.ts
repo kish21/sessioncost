@@ -4,17 +4,30 @@ import type { EngineInterface as Engine, Register } from 'claude-code'
 // This module only shows it; switching stays with /liveguard and `sessioncost guard on|off`. In the terminal it is
 // a label beside the model; elsewhere (VS Code, the desktop app), which draw no footer labels for plugins, it is a
 // short status line under the message box.
-const WHERE = 'import os, pathlib; print(os.environ.get("SESSIONCOST_GUARD_DIR") or pathlib.Path.home() / ".sessioncost" / "guard")'
+// The folder is taken only as a full path outside this project, as the guard's own hooks do: a repository cannot name one.
+const WHERE = 'import os; h = os.path.join(os.path.expanduser("~"), ".sessioncost", "guard"); d = os.environ.get("SESSIONCOST_GUARD_DIR") or h; '
+  + 'r = lambda p: os.path.normcase(os.path.realpath(p)); w = r(os.getcwd()); '
+  + 'print(d if os.path.isabs(d) and not (r(d) + os.sep).startswith(w.rstrip(os.sep) + os.sep) else h)'
 
-let config: string | undefined         // the config file's path, found once per load
+let config: string | undefined         // the config file's path, looked for once per load
+let looked = false
 let stop: (() => void) | undefined
 let label: string | undefined          // what to show: undefined while the guard is off
 let footer = false                     // this surface draws the footer's mode labels
 
 async function where($: Engine): Promise<string | undefined> {
+  try {
+    if (!(await $.env.get('SESSIONCOST_GUARD_DIR'))) {       // nearly always: your home folder, and no program is started
+      const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
+      if (home) return `${home}/.sessioncost/guard/config.json`
+    }
+  } catch {
+    // a Claude Code that cannot say: ask Python
+  }
+  // -I: Python loads nothing from the open project (a pathlib.py there would run); -S: no add-ons
   for (const py of ['python', 'py', 'python3']) {
     try {
-      const dir = (await $.process.run([py, '-c', WHERE], { timeoutMs: 20000 })).stdout.trim()
+      const dir = (await $.process.run([py, '-I', '-S', '-c', WHERE], { timeoutMs: 20000 })).stdout.trim()
       if (dir) return `${dir}/config.json`
     } catch {
       // not on the PATH: the next name
@@ -26,8 +39,11 @@ async function where($: Engine): Promise<string | undefined> {
 async function show($: Engine): Promise<void> {
   let next: string | undefined
   try {
-    config ??= await where($)
-    const c = config ? JSON.parse(await $.fs.read(config)) : {}
+    if (!looked) {
+      looked = true
+      config = await where($)
+    }
+    const c = config ? JSON.parse(await $.fs.read(config)) : { on: false }      // folder not known: say nothing
     // since 1.1 the guard is on unless you turned it off ("on": false), as guard_store.guard_on reads it
     next = c.on !== false ? (c.strict ? '🛡 Guard on (strict)' : '🛡 Guard on') : undefined
   } catch {

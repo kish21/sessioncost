@@ -2,7 +2,7 @@
 
 Removes:
 - LiveGuard hooks from all five agents (every other hook is kept)
-- LiveGuard git hooks in the current repository (restoring any previous hooks)
+- LiveGuard git hooks in the current repository and every other one they were switched on in (restoring any previous hooks)
 - `/sessioncost` and `/liveguard` skills from all five agents
 - `~/.sessioncost` (reports, guard logs, settings, helper environments)
 - Agent plugins (Claude Code, Codex, Cursor) and editor extensions (VS Code, Cursor, Antigravity)
@@ -25,9 +25,10 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import guard_git
+from . import guard_git, uninstall_left
 from .cli_setup import SKILL_HOMES
-from .names import GUARD_CMD, OLD_GUARD_CMDS
+from .uninstall_self import after_exit, remove_around
+from .names import GUARD_CMD, OLD_GUARD_CMDS, agent_dir, claude_dir, without_ours
 
 WINDOWS = sys.platform == "win32"
 EXTENSION_ID = "kish21.sessioncost"
@@ -46,15 +47,11 @@ class CmdStep:
 
 def _hook_files(home: Path) -> list[tuple[str, Path]]:
     codex = Path(os.environ.get("CODEX_HOME") or home / ".codex")
-    copilot = Path(os.environ.get("COPILOT_HOME") or home / ".copilot")
-    return [("Claude Code", home / ".claude" / "settings.json"), ("Codex", codex / "hooks.json"),
+    copilot = dict.fromkeys([Path(os.environ.get("COPILOT_HOME") or home / ".copilot"), home / ".copilot"])     # VS Code: the second
+    claude = dict.fromkeys([claude_dir(home), home / ".claude"])        # an earlier setup wrote to ~/.claude whatever was set
+    return [*(("Claude Code", c / "settings.json") for c in claude), ("Codex", codex / "hooks.json"),
             ("Cursor", home / ".cursor" / "hooks.json"), ("Antigravity", home / ".gemini" / "config" / "hooks.json"),
-            ("Copilot", copilot / "hooks" / "sessioncost-guard.json")]
-
-
-def _ours(entry) -> bool:
-    text = json.dumps(entry).lower()
-    return "sessioncost" in text and " hook " in text
+            *(("Copilot", c / "hooks" / "sessioncost-guard.json") for c in copilot)]
 
 
 def _without_ours(data: dict) -> dict | None:
@@ -67,7 +64,7 @@ def _without_ours(data: dict) -> dict | None:
     if isinstance(hooks, dict):
         kept = {}
         for ev, entries in hooks.items():
-            left = [x for x in entries if not _ours(x)] if isinstance(entries, list) else entries
+            left = without_ours(entries) if isinstance(entries, list) else entries
             found = found or left != entries
             if left:
                 kept[ev] = left
@@ -80,7 +77,7 @@ _PLUGIN_KEY_RE = re.compile(r"^sessioncost@[A-Za-z0-9._-]+$")
 
 def _claude_plugin_keys(home: Path) -> list[str]:
     try:
-        plugins = json.loads((home / ".claude" / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
+        plugins = json.loads((claude_dir(home) / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     if not isinstance(plugins, dict):
@@ -92,20 +89,7 @@ def _claude_plugin_keys(home: Path) -> list[str]:
 
 
 def _has_git_hooks(cwd: str) -> bool:
-    try:
-        hdir = guard_git.hooks_dir(cwd)
-    except Exception:
-        return False
-    if not hdir or not hdir.is_dir():
-        return False
-    for name in guard_git.HOOKS:
-        p = hdir / name
-        try:
-            if p.is_file() and guard_git.MARKER in p.read_text(encoding="utf-8", errors="replace"):
-                return True
-        except OSError:
-            pass
-    return False
+    return guard_git.has_ours(cwd)
 
 
 def _codex_plugin_dirs(home: Path) -> list[Path]:
@@ -136,14 +120,14 @@ def plan(home: Path, *, purge_backups: bool = True) -> list[tuple[str, Path, dic
     out: list[tuple[str, Path, dict | None]] = []
     for agent, p in _hook_files(home):
         if p.is_file():
-            if p.name == "sessioncost-guard.json":
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                data = None
+            new = _without_ours(data) if isinstance(data, dict) else None
+            if p.name == "sessioncost-guard.json" and not (new and new.get("hooks")):
                 out.append((f"{agent}: LiveGuard hooks file", p, None))
             else:
-                try:
-                    data = json.loads(p.read_text(encoding="utf-8-sig"))
-                except (OSError, ValueError):
-                    data = None
-                new = _without_ours(data) if isinstance(data, dict) else None
                 if new is not None:
                     out.append((f"{agent}: LiveGuard hooks (your other hooks stay)", p, new))
         if purge_backups:
@@ -151,8 +135,8 @@ def plan(home: Path, *, purge_backups: bool = True) -> list[tuple[str, Path, dic
             if bak.is_file():
                 out.append((f"{agent}: hook backup file", bak, None))
     for agent, folder, sub, _ in SKILL_HOMES:
-        for name in ("sessioncost", GUARD_CMD, *OLD_GUARD_CMDS):
-            skill = home / folder / sub / name / "SKILL.md"
+        bases = dict.fromkeys([agent_dir(folder, home), home / folder])      # an earlier setup wrote to the home folder whatever was set
+        for name, skill in [(n, b / sub / n / "SKILL.md") for b in bases for n in ("sessioncost", GUARD_CMD, *OLD_GUARD_CMDS)]:
             try:
                 if f"name: {name}" in skill.read_text(encoding="utf-8", errors="replace"):
                     out.append((f"{agent}: /{name} skill", skill.parent, None))
@@ -166,7 +150,8 @@ def plan(home: Path, *, purge_backups: bool = True) -> list[tuple[str, Path, dic
     if data_dir.is_dir():
         out.append(("SessionCost's own folder: reports, guard logs, settings", data_dir, None))
     if purge_backups:
-        for pattern in ("sessioncost-backup-*", "sessioncost-uninstall-backup-*"):
+        day = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*"      # only the names uninstall gives: another folder is the user's
+        for pattern in (f"sessioncost-backup-{day}", f"sessioncost-uninstall-backup-{day}"):
             for d in sorted(home.glob(pattern)):
                 if d.is_dir():
                     out.append(("Previous SessionCost backup folder", d, None))
@@ -205,6 +190,7 @@ def plan_commands(home: Path, *, exe: str | None = None, here: Path | None = Non
     seen_editors: set[str] = set()
     ext_roots = (
         ("VS Code", "code", home / ".vscode" / "extensions"),
+        ("VS Code Insiders", "code-insiders", home / ".vscode-insiders" / "extensions"),
         ("Cursor", "cursor", home / ".cursor" / "extensions"),
         ("Antigravity", "antigravity", home / ".antigravity" / "extensions"),
         ("Antigravity", "antigravity", home / ".gemini" / "antigravity" / "extensions"),
@@ -306,7 +292,8 @@ def _backup_target(backup_dir: Path, home: Path, p: Path) -> Path:
         return backup_dir / p.relative_to(home)
     except ValueError:
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", p.name) or "item"
-        return backup_dir / "external" / safe_name
+        names = (backup_dir / "external" / (safe_name + end) for end in ("", *(f"-{n}" for n in range(2, 100))))
+        return next(at for at in names if not at.exists())      # the same name from two agents: each its own copy
 
 
 def _force_writable(func, path, _exc) -> None:
@@ -340,6 +327,12 @@ def _delete_path(p: Path) -> None:
             shutil.rmtree(p, onerror=_force_writable)
 
 
+def _own_env(p: Path) -> Path | None:
+    """The Python environment this program runs on, when it sits inside `p`: Windows cannot delete a running program."""
+    env = Path(sys.prefix)
+    return env if WINDOWS and p in env.parents else None
+
+
 def run(home: Path, items: list[tuple[str, Path, dict | None]], *, backup: bool = False) -> tuple[Path | None, list[str]]:
     """Remove each item. When backup=True, moves copies into ~/sessioncost-backup-<date>; otherwise deletes cleanly."""
     backup_dir = home / time.strftime("sessioncost-backup-%Y-%m-%d-%H%M%S") if backup else None
@@ -347,15 +340,18 @@ def run(home: Path, items: list[tuple[str, Path, dict | None]], *, backup: bool 
     for label, p, new in items:
         try:
             if new is not None:
-                if _is_link_or_junction(p):
-                    raise OSError(f"Refusing to edit symlink or junction: {p}")
+                at = p.resolve() if p.is_symlink() else p       # dotfiles kept elsewhere: the file itself, as setup does
                 if backup_dir is not None:
                     keep = _backup_target(backup_dir, home, p)
                     keep.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(p, keep)
-                _atomic_write_text(p, json.dumps(new, indent=2) + "\n")
+                _atomic_write_text(at, json.dumps(new, indent=2) + "\n")
                 continue
 
+            if (own := _own_env(p)) and not _is_link_or_junction(p):
+                failed += [f"{label}: {x}" for x in remove_around(p, own, backup_dir and _backup_target(backup_dir, home, p))]
+                after_exit(own, p)
+                continue
             if backup_dir is not None:
                 keep = _backup_target(backup_dir, home, p)
                 keep.parent.mkdir(parents=True, exist_ok=True)
@@ -408,7 +404,8 @@ def run(home: Path, items: list[tuple[str, Path, dict | None]], *, backup: bool 
 
 def _run_cmd(argv: list[str]) -> tuple[bool, str]:
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                           cwd=str(Path.home()) if argv[1:2] == ["-m"] else None)      # -m: never code from the open project
         return r.returncode == 0, (r.stdout or "") + (r.stderr or "")
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e)
@@ -420,24 +417,26 @@ def main(argv: list[str]) -> int:
     yes = "--yes" in argv or "-y" in argv
     keep_backup = "--backup" in argv
     items = plan(home, purge_backups=not keep_backup)
-    has_git = _has_git_hooks(cwd)
+    repos = [r for r in dict.fromkeys([cwd, *guard_git.remembered()]) if _has_git_hooks(r)]
     cmds = plan_commands(home)
 
-    if not items and not has_git and not cmds:
+    if not items and not repos and not cmds:
         print("SessionCost: nothing of SessionCost or LiveGuard found on this computer.")
         return 0
 
     print("SessionCost will remove:")
     for label, p, _ in items:
         print(f"  {label}\n      {p}")
-    if has_git:
-        print(f"  LiveGuard git hooks in this repo\n      {cwd}")
+    for repo in repos:
+        print(f"  LiveGuard git hooks in a repo\n      {repo}")
     for st in cmds:
         print(f"  {st.label}")
     if keep_backup:
         print("A backup copy of removed files goes into ~/sessioncost-backup-<date> first.")
     else:
         print("This is a clean uninstall (no backup folder left behind). Pass --backup to keep a copy first.")
+    if left := uninstall_left.fixes_text(keep_backup):
+        print(left)
 
     if not yes:
         if not sys.stdin or not sys.stdin.isatty():
@@ -450,11 +449,12 @@ def main(argv: list[str]) -> int:
     failed: list[str] = []
     manual_after: list[str] = []
 
-    if has_git:
+    for repo in repos:
         try:
-            print(guard_git.uninstall(cwd))
+            if _has_git_hooks(repo):          # the current folder and a remembered one can be the same repo
+                print(guard_git.uninstall(repo))
         except Exception as e:
-            failed.append(f"LiveGuard git hooks ({cwd}): {e}")
+            failed.append(f"LiveGuard git hooks ({repo}): {e}")
 
     backup_dir, fs_failed = run(home, items, backup=keep_backup)
     failed.extend(fs_failed)
@@ -479,6 +479,8 @@ def main(argv: list[str]) -> int:
         print(f"Done. Backup: {backup_dir}")
     else:
         print("Done. SessionCost and LiveGuard have been removed.")
+    if any(new is None and _own_env(p) for _, p, new in items):
+        print("The Python it ran on is deleted a few seconds after this ends.")
     for f in failed:
         print(f"  Not removed (close the agent or editor using it, then run this again): {f}")
     if manual_after:

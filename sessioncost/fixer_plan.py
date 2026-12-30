@@ -8,8 +8,9 @@ from pathlib import Path
 
 from . import fixes as fixmod
 from .fixes.unused_skills import HIDE as SKILL_HIDE, off_steps as skill_steps, plain as plain_skill
-from . import practices, rules
-from .fixer_store import (BUILTIN_SETTING, HANDOVER_NAME, HEAD, LONG_CHAT, RULE_OF, SETTINGS, _first, _load, _size, _tok, _ts, _usd,
+from . import fixer_deny, practices, rules
+from .rule_text import add_rule
+from .fixer_store import (BUILTIN_SETTING, HANDOVER_NAME, LONG_CHAT, RULE_OF, SETTINGS, _first, _load, _size, _tok, _ts, _usd,
                           budget_usd, fixes_file, learned, learned_here, long_chat, project_path)
 
 # every agent's own instruction file at a project's top: a rule goes into each one that is there (two developers on
@@ -19,6 +20,14 @@ AGENT_FILES = ("CLAUDE.md", "GEMINI.md", "AGENTS.md", ".cursor/rules/sessioncost
 
 
 # ---- the to-do list and the change for each item ----
+def count_once(items: list[tuple[str, int, dict]]) -> int:
+    """The tokens of these (id, tokens, shared) together: what two fixes both point at counts once (fixes/overlap.py
+    shared); never less than the largest alone."""
+    ids = {i for i, _, _ in items}
+    twice = sum(int(n) for _, _, shared in items for o, n in (shared or {}).items() if o in ids) // 2
+    return max(sum(t for _, t, _ in items) - twice, max((t for _, t, _ in items), default=0))
+
+
 @dataclass
 class Change:
     path: Path
@@ -71,12 +80,8 @@ class Plan:
 
     @property
     def saving_tokens(self) -> int:
-        """Only what applying would fix: never manual steps, the handover or waste that came back. Tokens two fixes
-        both point at count once (fixes/overlap.py shared); never less than the largest fix alone."""
-        can = [i for i in self.items if i.can_apply]
-        ids = {i.id for i in can}
-        twice = sum(n for i in can for o, n in i.shared.items() if o in ids) // 2
-        return max(sum(i.tokens for i in can) - twice, max((i.tokens for i in can), default=0))
+        """Only what applying would fix: never manual steps, the handover or waste that came back."""
+        return count_once([(i.id, i.tokens, i.shared) for i in self.items if i.can_apply])
 
     @property
     def saving_usd(self) -> float:
@@ -99,25 +104,6 @@ def rules_file(agent: str, project: Path) -> Path:
     return project / "AGENTS.md"
 
 
-def add_rule(text: str | None, rule: str, path: Path) -> str:
-    """The file with one rule more, under SessionCost's own heading; everything else as it was."""
-    nl = "\r\n" if text and "\r\n" in text else "\n"
-    bullet = f"- {rule}"
-    if not text or not text.strip():
-        top = (f"---{nl}description: SessionCost rules that cut token waste{nl}alwaysApply: true{nl}---{nl}{nl}"
-               if path.suffix == ".mdc" else "")
-        return f"{top}{HEAD}{nl}{nl}{bullet}{nl}"
-    lines = text.splitlines()
-    if HEAD in lines:
-        i = lines.index(HEAD)
-        end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("#")), len(lines))
-        while end > i + 1 and not lines[end - 1].strip():
-            end -= 1
-        lines.insert(end, bullet)
-        return nl.join(lines) + nl
-    return text.rstrip("\r\n") + nl + nl + HEAD + nl + nl + bullet + nl
-
-
 def _read(path: Path) -> tuple[str | None, bytes | None, str]:
     """(text, bytes as they are, problem). A file that is not UTF-8 text is never touched."""
     if not path.exists():
@@ -134,8 +120,9 @@ def _read(path: Path) -> tuple[str | None, bytes | None, str]:
 
 UNUSED_IDS = ("unused-tools", "unused-builtin", "unused-skills")   # kept only if recent chats did not use them either
 # report only, never in `fix`: the user's own agent proposes these changes and waits for a yes (skills, helper files)
-REPORT_ONLY = ("long-chat", "model-choice", "helper-model", "skill-cost", "hook-output", "ignore-folders",
-               "large-files", "verbose-tests", "notes-file")
+REPORT_ONLY = ("long-chat", "skill-cost", "hook-output", "large-files", "notes-file")
+# in `fix` as a step the user takes, never in the live tip: they save money, and the tip speaks of tokens only
+CHEAPER_MODEL = ("model-choice", "helper-model", "cache-break")
 
 
 def _settings(text: str | None, updates: dict) -> tuple[str | None, str]:
@@ -179,6 +166,18 @@ def _narrow_builtin(it, targets: list[str], per: dict, was: int) -> None:
     whole = it.tokens
     it.tokens = sum(int(per.get(t) or 0) for t in targets) if per else round(whole * len(targets) / max(1, was))
     it.usd = it.usd * it.tokens / whole if whole else 0.0   # the same share of the money
+
+
+def _narrow(it, f: dict, targets: list[str], agent: str) -> None:
+    """The item after recent chats used some of its targets, where SessionCost has no setting to change: its tokens,
+    money, title and steps are about the rest only."""
+    per, whole, every = f.get("per_target") or {}, it.tokens, f.get("targets") or []
+    it.tokens = sum(int(per.get(t) or 0) for t in targets) if per else round(whole * len(targets) / max(1, len(every)))
+    it.usd = it.usd * it.tokens / whole if whole else 0.0
+    it.title = f"{', '.join(targets)}: not used in this project's recent chats"
+    it.why = "Sent with every call, and no recent chat of this project used it; the others are kept, because one did."
+    if it.id == "unused-tools":
+        it.steps = fixmod.turn_off_steps(agent, targets)
 
 
 def split_servers(project: Path, targets: list[str]) -> tuple[list[str], list[str]]:
@@ -261,6 +260,17 @@ def plan(a: dict, project, only: set[str] | None = None, home: Path | None = Non
             it.also.append(Change(path, before, add_rule(before, rule, path)))
             texts[path] = it.also[-1].after
 
+    def block_reads(it: Item, folders: list[str]) -> None:
+        """Claude Code: its file tools are kept out of the installed folders too (fixer_deny.py)."""
+        path = project / SETTINGS
+        before, prob = current(path)
+        after, prob = (None, prob) if prob else fixer_deny.add(before, folders)
+        if prob:
+            it.why += f" (Only the rule is added: {prob}.)"
+        elif after:
+            it.also.append(Change(path, before, after))
+            texts[path] = after
+
     def came_back(fid: str) -> dict | None:
         rec = applied.get(fid)
         return rec if rec and rec.get("chat") != p.chat and started > _ts(rec.get("at")) else None
@@ -279,6 +289,8 @@ def plan(a: dict, project, only: set[str] | None = None, home: Path | None = Non
                   tokens=int(f.get("saving_tokens") or 0), usd=float(f.get("saving_usd") or 0.0), kind="manual",
                   steps=str(f.get("how") or ""), shared=dict(f.get("shared") or {}))
         rule, updates, rest = RULE_OF.get(fid), {}, []
+        if fid == "helper-model":             # where each helper's model is set, then the trade-off
+            it.steps = "\n".join([*(f.get("items") or [])[:3], it.steps.replace(" (below)", "")])
         if fid == "unused-builtin" and agent == "claude-code":
             updates = dict(BUILTIN_SETTING[t] for t in targets if t in BUILTIN_SETTING)
             if len(targets) < len(f.get("targets") or []):    # a recent chat used one: name and count only the rest
@@ -304,6 +316,9 @@ def plan(a: dict, project, only: set[str] | None = None, home: Path | None = Non
                              round(whole * len(count) / max(1, len(every))))
                 it.usd = it.usd * it.tokens / whole if whole else 0.0
                 it.title = f"Hide {', '.join(count)} (not used in this project's recent chats)"
+        if fid in UNUSED_IDS and not updates and it.tokens == int(f.get("saving_tokens") or 0) and \
+                len(targets) < len(f.get("targets") or []):       # every other agent, and servers Claude Code's settings miss
+            _narrow(it, f, targets, agent)
         if rule:
             it.kind, it.steps = "rule", ""    # the rule is the change itself: nothing for the user to do by hand
             if in_file.get(rule):
@@ -319,6 +334,8 @@ def plan(a: dict, project, only: set[str] | None = None, home: Path | None = Non
                     continue                  # already fixed (in a file the agent reads): not shown again
             else:
                 add_everywhere(it, rule)
+                if fid == "ignore-folders" and agent == "claude-code" and it.change:
+                    block_reads(it, targets)
         elif updates:
             it.kind, path = "setting", project / SETTINGS
             before, prob = current(path)
@@ -346,7 +363,8 @@ def plan(a: dict, project, only: set[str] | None = None, home: Path | None = Non
             it.line = (f"{it.title}: it came back after the fix of {str(rec.get('at'))[:10]} "
                        f"({_size(it.tokens, it.usd)} in this chat)")
         else:
-            it.line = f"{it.title} ({_size(it.tokens, it.usd)} wasted in this chat)"
+            size = _usd(it.usd) if fid in CHEAPER_MODEL else _size(it.tokens, it.usd)
+            it.line = f"{it.title} ({size} wasted in this chat)"
         p.items.append(it)
 
     # rules the developer's own agent found in earlier chats: offered until they are in its files, in the project where
@@ -393,11 +411,23 @@ def plan(a: dict, project, only: set[str] | None = None, home: Path | None = Non
 def handover_unignored(project) -> bool:
     """A git project whose .gitignore does not list the handover file yet. SessionCost does not write that line
     itself: auto mode refused a program that edits .gitignore (owner, 2026-11-23); the agent adds it."""
-    project = Path(project)
-    if not (project / ".git").exists():
-        return False
-    before, _raw, prob = _read(project / ".gitignore")
-    return not prob and not any(x.strip().lstrip("/") == HANDOVER_NAME for x in (before or "").splitlines())
+    from .handover_archive import unignored
+    project, lines = Path(project), []
+    top = next((d for d in (project, *project.parents) if (d / ".git").exists()), None)     # a package in a monorepo too
+    for d in (project, *project.parents) if top else ():
+        text, _raw, prob = _read(d / ".gitignore")
+        if prob:
+            return False
+        here = "" if d == project else project.relative_to(d).as_posix() + "/"
+        for x in (text or "").splitlines():
+            x = x.strip().removeprefix("**/")
+            if "/" not in x:                   # a name alone counts in every folder below; a path from its own folder
+                lines.append(x)
+            elif x.lstrip("/").startswith(here):
+                lines.append(x.lstrip("/")[len(here):])
+        if d == top:
+            break
+    return bool(top) and unignored(lines)
 
 
 def render(p: Plan, verify: list[str] | None = None, newest: bool = True) -> str:
@@ -414,7 +444,8 @@ def render(p: Plan, verify: list[str] | None = None, newest: bool = True) -> str
     if p.subscription:
         out.append("(Money: what these tokens would cost at API prices; your plan is not billed per token.)")
     for n, it in enumerate(p.items, 1):
-        size = f"{_size(it.tokens, it.usd)} in this chat" if it.tokens or not it.id.startswith("learned-") else \
+        size = f"~{_usd(it.usd)} in this chat (money, not tokens)" if it.id in CHEAPER_MODEL else \
+            f"{_size(it.tokens, it.usd)} in this chat" if it.tokens or not it.id.startswith("learned-") else \
             "found by your agent, not measured"
         out.append(f"\n{n}. [{it.id}] {it.title} · {size}")
         out.append(f"   {it.why}")
@@ -431,7 +462,8 @@ def render(p: Plan, verify: list[str] | None = None, newest: bool = True) -> str
         elif it.kind == "handover":
             out.append(f"   The fix: your agent writes a handover in {HANDOVER_NAME} in this project (goal, what is "
                        "done, files changed, tests run, what is next) and you start a fresh chat."
-                       + (f" So it is not committed, your agent will add {HANDOVER_NAME} to .gitignore."
+                       + (" So it is not committed, your agent will add NEXT-SESSION*.md (the handover and its "
+                          "archive) to .gitignore."
                           if handover_unignored(p.project) else ""))
         elif it.change:
             out.append("   The change:")

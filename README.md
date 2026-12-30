@@ -25,18 +25,18 @@ Install a pinned release directly from PyPI — no `irm | iex`, no `curl | sh`, 
 
 ```sh
 # With pip (any OS with Python 3.10+)
-python -m pip install sessioncost==1.2.11
+python -m pip install sessioncost==1.2.12
 python -m sessioncost setup
 
 # With uv
-uv tool install sessioncost==1.2.11
+uv tool install sessioncost==1.2.12 --link-mode copy
 sessioncost setup
 ```
 
 **Zero-network / corporate environments:** pass `--offline` to `setup` (or set `SESSIONCOST_OFFLINE=1`) to guarantee **zero outbound network calls** at runtime:
 
 ```sh
-python -m pip install sessioncost==1.2.11
+python -m pip install sessioncost==1.2.12
 python -m sessioncost setup --offline
 ```
 
@@ -44,9 +44,9 @@ python -m sessioncost setup --offline
 
 If you prefer a one-line installer (installs the pinned PyPI release using `uv` or `python3` without `ExecutionPolicy Bypass`):
 
-| Windows (PowerShell) | `irm https://raw.githubusercontent.com/kish21/sessioncost/v1.2.11/install.ps1 \| iex` |
+| Windows (PowerShell) | `irm https://raw.githubusercontent.com/kish21/sessioncost/v1.2.12/install.ps1 \| iex` |
 |---|---|
-| **Mac / Linux** | `curl -fsSL https://raw.githubusercontent.com/kish21/sessioncost/v1.2.11/install.sh \| sh` |
+| **Mac / Linux** | `curl -fsSL https://raw.githubusercontent.com/kish21/sessioncost/v1.2.12/install.sh \| sh` |
 
 It ends with `/sessioncost added` for each agent it found. Then restart your agent.
 
@@ -82,7 +82,7 @@ You need two. Type them in a chat, in any agent (Claude Code, Codex, Cursor, Ant
 | In a chat | What it does |
 |---|---|
 | `/sessioncost` | Builds the report of this chat, gives you its link and names the top fix. Say "fix it" and your agent fixes the waste, after your yes |
-| `/liveguard off` | [The guard](https://kish21.github.io/sessioncost-help/guard/what-it-does/) is on from install, for every chat, in every agent: it checks each step before it runs, blocks the dangerous ones and asks before the risky ones. It is a safety net for an agent's mistakes, not a wall against a determined attacker. `/liveguard off` turns it off, `/liveguard` turns it back on |
+| `/liveguard off` | [The guard](https://kish21.github.io/sessioncost-help/guard/what-it-does/) is on for every chat once `sessioncost setup` has run: setup adds it to every agent it finds (the Claude Code plugin needs no setup). In Codex, trust its hooks once (Settings > Hooks, or `/hooks` in a terminal). If you used the Codex, Cursor or Antigravity plugin instead, type `/liveguard` once. It checks each step before it runs, blocks the dangerous ones and asks before the risky ones. It is a safety net for an agent's mistakes, not a wall against a determined attacker. `/liveguard off` turns it off, `/liveguard` turns it back on |
 
 Everything else is optional. When the guard asks about a step that is normal for your project, its message gives you
 the exact line to send so it stops asking; you do not need to remember it.
@@ -105,9 +105,11 @@ Terminal commands, report options and the guard's settings:
 - **Strict offline mode (zero outbound network calls):** run `sessioncost setup --offline`, `sessioncost guard offline on`,
   or set `SESSIONCOST_OFFLINE=1`. This guarantees zero outbound network requests across the live guard, price updates,
   and self-updates.
-- Without offline mode, the one outbound check is in the guard: when the agent installs a public package, the guard
-  checks its release age on `pypi.org` or `registry.npmjs.org` (nothing else). Installs using private/custom registries
-  (`--index-url`, `--registry`, etc.) and scoped npm packages (`@org/pkg`) are skipped automatically so internal package
+- Without offline mode, there are two automatic outbound checks. **New version:** at most once a day, SessionCost asks
+  `pypi.org` for its own newest version number, so your agent can tell you when one is out. Nothing about you or your
+  chats is sent; "turn token tips off" stops it too. **Package age:** when the agent installs a public package, the guard
+  checks its release age on `pypi.org` or `registry.npmjs.org`. Installs using private/custom registries
+  (`--index-url`, `--registry`, `.npmrc`, `pip.conf`, `uv.toml`, `pyproject.toml`, etc.) and scoped npm packages (`@org/pkg`) are skipped automatically so internal package
   names are never sent to public registries. To disable release-age lookups alone: `sessioncost guard fresh-releases off`.
 
 More: **[SECURITY.md](SECURITY.md)** (local file & network access summary) · **[Threat model](docs/security/THREAT-MODEL.md)** · **[Privacy and security](https://kish21.github.io/sessioncost-help/reference/privacy/)**.

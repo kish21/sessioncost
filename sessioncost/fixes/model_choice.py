@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .. import prices as pricemod
 from ..model import Call, Fix, Session
 from .common import turns_where
 
@@ -15,6 +14,8 @@ MAX_MECHANICAL_THINKING = 200
 
 def _cheaper_peer(model: str) -> str | None:
     m = (model or "").lower()
+    if "opus-5-6" in m:
+        return "claude-sonnet-5-6"
     if any(k in m for k in ("opus-5", "fable", "mythos")):
         return "claude-sonnet-5-5"
     if "opus-4" in m or "opus" in m:
@@ -56,10 +57,7 @@ def model_choice(s: Session, pr, home: Path | None = None) -> Fix | None:
         if not peer or not _is_mechanical(c) or (c.agent, c.n) in claimed:
             continue
         cur_usd = pr.total(c)
-        peer_rates, _, _ = pricemod.rates(peer, pr.prices)
-        peer_rates = pricemod.for_prompt(peer_rates, c.usage.context)
-        peer_usd = sum(pricemod.cost(c.usage, peer_rates).values())
-        diff = max(0.0, cur_usd - peer_usd)
+        diff = max(0.0, cur_usd - pr.total_on(c, peer))
         if diff <= 0:
             continue
         src_model = src_model or c.model

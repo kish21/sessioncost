@@ -18,21 +18,31 @@ def _is_lock_or_build(target: str) -> bool:
     return "/dist/" in p or "/build/" in p or "/node_modules/" in p
 
 
+SEARCH_NEAR = 3          # a read this many calls after a search is taken as following it up
+
+
+def _searched_for(target: str, i: int, searches: list[tuple[int, str]]) -> bool:
+    """This read follows a search: one just before it, or one that named this file. The log keeps what was looked for,
+    not always where, so nearness stands in for "the same folder" (one early search used to excuse the whole chat)."""
+    name = target.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return any(i - j <= SEARCH_NEAR or (len(name) > 3 and name in what) for j, what in searches)
+
+
 def big_result_action_ids(calls: list[Call]) -> set[int]:
     edited = {a.target for c in calls for a in c.actions if a.kind in ("edit", "write") and a.target}
-    searched_so_far = False
+    searches: list[tuple[int, str]] = []
     out: set[int] = set()
-    for c in calls:
+    for i, c in enumerate(calls):
         for a in c.actions:
             if a.kind == "search":
-                searched_so_far = True
+                searches.append((i, f"{a.target} {a.label}".lower()))
                 continue
             t = tok(a.result_chars)
             if a.kind == "read" and _is_lock_or_build(a.target):
                 if t >= LOCKFILE_TOKENS:
                     out.add(id(a))
             elif t >= BIG_RESULT_TOKENS:
-                if a.kind != "read" or not ("(lines " in a.label or a.target in edited or searched_so_far):
+                if a.kind != "read" or not ("(lines " in a.label or a.target in edited or _searched_for(a.target, i, searches)):
                     out.add(id(a))
     return out
 
@@ -46,11 +56,11 @@ def big_results(s: Session, pr) -> Fix | None:
 
     for calls in [s.calls] + [h.calls for h in s.helpers]:
         edited = {a.target for c in calls for a in c.actions if a.kind in ("edit", "write") and a.target}
-        searched_so_far = False
+        searches: list[tuple[int, str]] = []
         for i, c in enumerate(calls):
             for a in c.actions:
                 if a.kind == "search":
-                    searched_so_far = True
+                    searches.append((i, f"{a.target} {a.label}".lower()))
                     continue
                 t = tok(a.result_chars)
                 lock_or_build = a.kind == "read" and _is_lock_or_build(a.target)
@@ -60,7 +70,7 @@ def big_results(s: Session, pr) -> Fix | None:
                 elif t < BIG_RESULT_TOKENS:
                     continue
                 elif a.kind == "read":
-                    if "(lines " in a.label or a.target in edited or searched_so_far:
+                    if "(lines " in a.label or a.target in edited or _searched_for(a.target, i, searches):
                         continue
                 later = calls[i + 1 :]
                 if not later:

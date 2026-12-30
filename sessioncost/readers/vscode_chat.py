@@ -65,7 +65,8 @@ def is_chat(path: Path) -> bool:
 def replay(path: Path) -> dict:
     """The chat as VS Code holds it: a .json file as it is, a .jsonl file with its edits applied in order."""
     if path.suffix == ".json":
-        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        chat = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return chat if isinstance(chat, dict) else {}
     state: dict = {}
     with path.open(encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -88,7 +89,7 @@ def replay(path: Path) -> dict:
                         lst[r["i"]:] = v
                     else:
                         lst.extend(v)
-            except (ValueError, KeyError, IndexError, TypeError):
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
                 continue                        # one broken edit does not lose the chat
     return state
 
@@ -115,7 +116,7 @@ def _model(m: str) -> str:
 def _ms(v) -> datetime | None:
     try:
         return datetime.fromtimestamp(float(v) / 1000, tz=timezone.utc) if v else None
-    except (TypeError, ValueError, OSError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -237,8 +238,8 @@ class VSCodeChatReader:
                                 thinking=think or None)
                 carried += out_chars + sum(a.result_chars for a in c.actions)
                 calls.append(c)
-            # where Copilot counted the tokens of this request, the estimate is scaled to them: the input so the last
-            # call carries what Copilot counted, the output so all its calls together wrote what it counted
+            # where Copilot counted the tokens of this request, the estimate is brought to them (_scale): the input so the
+            # last call carries what Copilot counted, the output so all its calls together wrote what it counted
             p_tok = int(md.get("promptTokens") or q.get("promptTokens") or 0)
             o_tok = int(md.get("outputTokens") or q.get("completionTokens") or 0)
             if p_tok or o_tok:
@@ -248,7 +249,7 @@ class VSCodeChatReader:
             turn.calls = calls
             conv_chars = carried
             last_end = end or start
-        self._scale(counted, [c for t in turns for c in t.calls])
+        cut = self._scale(counted,[c for t in turns for c in t.calls])
         s.turns = [t for t in turns if t.calls or t.n > 0]
         main = [c for t in s.turns for c in t.calls]
         for i, c in enumerate(main, 1):
@@ -265,8 +266,8 @@ class VSCodeChatReader:
         asked = sum(1 for t in s.turns if t.n > 0)
         s.counts_note = counts_note(len(counted), asked)
         s.notes.append(s.counts_note + ", so the cost is a range.")
-        if any(c.usage.fresh_input >= MAX_PROMPT for c in main):
-            s.notes.append(f"Some calls are counted at {MAX_PROMPT // 1000}K tokens, an assumed prompt limit: Copilot "
+        if cut:
+            s.notes.append(f"Some calls are counted at {max(c.usage.fresh_input for c in main) // 1000}K tokens, an assumed prompt limit: Copilot "
                            "trims older tool output to fit the model, and the log does not say how much.")
         if auto:
             s.notes.append("Copilot picked the model itself (\"auto\") and did not always record which one, so some "
@@ -274,16 +275,21 @@ class VSCodeChatReader:
         return s
 
     @staticmethod
-    def _scale(counted: list, every_call: list[Call]) -> None:
-        """Bring the estimates in line with Copilot's own counts where it gave them; the calls of requests it did not
-        count are scaled by the median of those corrections (text alone misses the system prompt and the tools)."""
-        ratios, done = [], set()
+    def _scale(counted: list, every_call: list[Call]) -> bool:
+        """Bring the estimates in line with Copilot's own counts where it gave them. What the text misses is the system
+        prompt and the tools: the same size in every call, so it is added. Text that counts too high (Copilot trimmed
+        it) is scaled down. The calls of requests it did not count get the median of those corrections.
+        True when a call was cut to the assumed prompt limit."""
+        def corrected(est: int, seen: tuple[int, int]) -> int:
+            real, was = seen
+            return est + real - was if real >= was else max(1, round(est * real / was))
+
+        fixes, done = [], set()
         for calls, p_tok, o_tok in counted:
             if p_tok and calls[-1].usage.fresh_input:
-                k = p_tok / calls[-1].usage.fresh_input
-                ratios.append(k)
+                fixes.append((p_tok, calls[-1].usage.fresh_input))
                 for c in calls:
-                    c.usage.fresh_input = max(1, round(c.usage.fresh_input * k))
+                    c.usage.fresh_input = corrected(c.usage.fresh_input, fixes[-1])
                     done.add(id(c))
             if o_tok:
                 est = sum(c.usage.output for c in calls) or 1
@@ -291,7 +297,11 @@ class VSCodeChatReader:
                     c.usage.output = max(1, round(c.usage.output * o_tok / est))
                     if c.usage.thinking:
                         c.usage.thinking = min(c.usage.thinking, c.usage.output)
-        k = sorted(ratios)[len(ratios) // 2] if ratios else 1.0
+        middle = sorted(fixes, key=lambda f: f[0] - f[1])[len(fixes) // 2] if fixes else (1, 1)
+        limit, cut = max([MAX_PROMPT, *(real for real, _ in fixes)]), False      # Copilot counted a longer one: it fits
         for c in every_call:
             if id(c) not in done:
-                c.usage.fresh_input = min(MAX_PROMPT, max(1, round(c.usage.fresh_input * k)))
+                est = corrected(c.usage.fresh_input, middle)
+                cut = cut or est > limit * 1.05          # a few tokens over a counted one is only the estimate's error
+                c.usage.fresh_input = min(limit, est)
+        return cut

@@ -42,7 +42,9 @@ from .totals import (
     _tok,
     home,
     load_prices,
+    no_such_project,
 )
+from .week_compare import pct as share_text, share
 
 INSIGHTS_PAGE = "insights.html"
 _GIT_COMMIT_RE = re.compile(r"(?:^|[;&|\n]\s*)git\s+(?:-[Cc]\s+\S+\s+)*commit\b")
@@ -106,6 +108,14 @@ def _normalize_agent(spec: str | None) -> str | None:
     return AGENT_ALIASES.get(key, key)
 
 
+def _agent_matches(wanted: str | None, agent: str | None) -> bool:
+    """Is this chat's agent the one asked for? "copilot" is Copilot in the terminal and in VS Code Chat."""
+    if not wanted:
+        return True
+    key = _normalize_agent(agent)
+    return key == wanted or (wanted == "copilot" and key == "copilot-vscode")
+
+
 def _session_tool_and_commit_counts(s) -> tuple[int, int]:
     """Count total tool calls and non-error git commit commands in a Session."""
     calls = [c for t in getattr(s, "turns", ()) for c in getattr(t, "calls", ())]
@@ -136,7 +146,7 @@ def _collect_safety(guard_folder: Path | None = None, project: str | None = None
     for c in raw.get("chats") or []:
         if project and not _key_matches(project, c.get("cwd", ""), c.get("project", "")):
             continue
-        if agent and _normalize_agent(c.get("via")) != agent:
+        if not _agent_matches(agent, c.get("via")):
             continue
         if cutoff:
             ts_str = str(c.get("last") or c.get("first") or "")[:10]
@@ -248,20 +258,18 @@ def collect(
     week_agg: dict[str, dict] = {}
     waste_agg: dict[str, dict] = {}
     rules_in_files: dict[str, dict] = {}
-    skipped = 0
     cache = SummaryCache(P)
 
-    for stamp, path in found:
-        if cutoff and stamp is not None:
-            stamp_dt = _as_dt(stamp)
-            if stamp_dt is not None and (stamp_dt.astimezone().date() + timedelta(days=1)) < cutoff:
-                continue
-        try:
-            a = cache.get_or_analyse(path, P, mode="full", engines=engines)
-        except Exception:
-            skipped += 1
-            continue
+    # "this week vs last week" needs two weeks of chats, also when the page itself shows fewer days (issue #55)
+    read_from = min(cutoff, ref_today - timedelta(days=2 * week.DEFAULT_DAYS - 1)) if cutoff else None
 
+    def recent(stamp) -> bool:
+        when = _as_dt(stamp) if read_from and stamp is not None else None
+        return when is None or (when.astimezone().date() + timedelta(days=1)) >= read_from
+
+    found = [x for x in found if recent(x[0])]
+    read, skipped = cache.read_all(found, P, mode="full", engines=engines)
+    for stamp, path, a in read:
         meta = a["meta"]
         tot = a["totals"]
         when_dt = _as_dt(meta.get("ended")) or _as_dt(meta.get("started")) or _as_dt(stamp)
@@ -269,7 +277,7 @@ def collect(
             skipped += 1
             continue
         chat_date = when_dt.astimezone().date()
-        if cutoff and chat_date < cutoff:
+        if read_from and chat_date < read_from:
             continue
 
         proj_path = str(meta.get("cwd") or "").strip()
@@ -279,10 +287,12 @@ def collect(
 
         agent_key = _normalize_agent(str(meta.get("agent") or "unknown")) or "unknown"
         agent_label = str(meta.get("agent_label") or AGENT_LABELS.get(agent_key, agent_key))
-        if agent_filter and agent_key != agent_filter:
+        if not _agent_matches(agent_filter, agent_key):
             continue
 
         matched_for_week.append((when_dt, path, None, a))
+        if cutoff and chat_date < cutoff:
+            continue                          # only for the comparison with last week
 
         # Track rules found in project instruction files
         for r in (meta.get("rules_check") or {}).get("rules") or []:
@@ -568,12 +578,12 @@ def collect(
             "saving_tokens": int(w["saving_tokens"]),
             "saving_usd": round(float(w["saving_usd"]), 6),
             "fix": week._fix_text_for(fid, w["how"]),
-            "can_auto_fix": fid in fixer_store.RULE_OF or fid in ("unused-tools", "unused-builtins", "long-chat"),
+            "can_auto_fix": fid in fixer_store.RULE_OF or fid in ("unused-tools", "unused-builtin", "long-chat"),
             "rule_in_files": files,
             "applied_count": len(app),
             "session_ids": _sort_sids(w["session_ids"]),
         })
-    wastes.sort(key=lambda r: (-r["saving_usd"], -r["saving_tokens"], r["id"]))
+    wastes.sort(key=lambda r: (-r["saving_tokens"], -r["saving_usd"], r["id"]))     # tokens first (owner)
 
     recommendations: list[dict] = []
     for rank, w in enumerate(wastes, 1):
@@ -664,6 +674,7 @@ def collect(
         "sessions": session_rows,
         "meta": {
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "today": ref_today.isoformat(),       # the day here, as the chats' dates are
             "project_filter": project or "",
             "agent_filter": agent_filter or "",
             "since": cutoff.isoformat() if cutoff else "",
@@ -686,9 +697,10 @@ def render_text(data: dict, html_path: Path | None = None) -> str:
         f"SessionCost insights ({s['chats']} chat{'s' if s['chats'] != 1 else ''} · "
         f"{s['projects']} project{'s' if s['projects'] != 1 else ''} · "
         f"{s['agents']} agent{'s' if s['agents'] != 1 else ''})",
-        f"Totals: {_money(s['usd'])} spent ({_tok(s['sent'])} sent, {_tok(s['output'])} written) · "
+        f"Totals: {_tok(s['sent'])} tokens sent, {_tok(s['output'])} written (about {_money(s['usd'])}) · "
         f"{_hours_str(s['working_min'])} working · {s['tools']} tool calls · {s['commits']} commits",
-        f"Measured waste: {_money(s['waste_usd'])} ({_tok(s['waste_tokens'])} tokens, {s['waste_share_pct']:.0f}% of spend)",
+        f"Measured waste: {_tok(s['waste_tokens'])} tokens, {share_text(share(s['waste_tokens'], s['sent']))} of what was sent "
+        f"(about {_money(s['waste_usd'])})",
     ]
 
     if safety["available"]:
@@ -709,8 +721,8 @@ def render_text(data: dict, html_path: Path | None = None) -> str:
     if s["biggest_saving"]:
         b = s["biggest_saving"]
         lines.append(
-            f"\nBiggest saving: {b['title']} — {_money(b['saving_usd'])} "
-            f"({_tok(b['saving_tokens'])} tokens across {b['chats']} chat{'s' if b['chats'] != 1 else ''})"
+            f"\nBiggest saving: {b['title']} — {_tok(b['saving_tokens'])} tokens "
+            f"({_money(b['saving_usd'])}, across {b['chats']} chat{'s' if b['chats'] != 1 else ''})"
         )
         lines.append(f"  Where: {b['where']}")
         lines.append(f"  Fix: {b['what']}")
@@ -735,7 +747,7 @@ def render_text(data: dict, html_path: Path | None = None) -> str:
         lines.append("\nTop recommendations:")
         for r in data["recommendations"][:3]:
             lines.append(
-                f"  {r['rank']}. {r['title']} — {_money(r['saving_usd'])} ({r['where']})"
+                f"  {r['rank']}. {r['title']} — {_tok(r['saving_tokens'])} tokens, {_money(r['saving_usd'])} ({r['where']})"
             )
             lines.append(f"     {r['what']}")
 
@@ -808,6 +820,23 @@ def _date_range_label(meta: dict, sessions: list[dict]) -> str:
     return f"All time · {span}"
 
 
+def _window_pills(meta: dict) -> str:
+    """The time buttons this page can answer: it holds only the days it was built with, so it offers no longer window
+    and never calls 30 days "All" (issue #55)."""
+    built = int(meta.get("days") or 0)
+    since = "" if built else str(meta.get("since") or "")
+    today = date.fromisoformat(meta["today"]) if meta.get("today") else datetime.now().date()
+    have = built or ((today - date.fromisoformat(since)).days + 1 if since else 10 ** 6)
+    pills = [(str(n), f"{n}d") for n in sorted({7, 30, built} - {0}) if n <= have]
+    if today.day <= have:
+        pills.append(("month", "This month"))
+    if not built:
+        pills.append(("all", f"Since {since}" if since else "All"))
+    start = str(built) if built else "all"
+    return "\n    ".join(f'<button type="button" class="fpill{" active" if key == start else ""}" data-days="{key}">{_e(name)}</button>'
+                         for key, name in pills)
+
+
 def _svg_efficiency_ring(score: float, projected: float | None = None) -> str:
     """Animated SVG Efficiency Score Ring (0-100) showing current productive share + optional projected arc."""
     sc = max(0.0, min(100.0, float(score)))
@@ -830,7 +859,7 @@ def _svg_efficiency_ring(score: float, projected: float | None = None) -> str:
         f'<text id="ringScoreVal" x="80" y="76" text-anchor="middle" class="ring-val">{sc:.0f}</text>'
         f'<text id="ringScoreLbl" x="80" y="96" text-anchor="middle" class="ring-sub">{_e(grade)}</text>'
         f'<text id="ringProjLbl" x="80" y="112" text-anchor="middle" class="ring-proj">'
-        f'{f"→ {proj:.0f} with fixes" if proj > sc + 0.5 else "clean score"}</text>'
+        f'{f"→ {proj:.0f} fixed" if proj > sc + 0.5 else "clean score"}</text>'
         '</svg>'
     )
 
@@ -885,12 +914,13 @@ def _svg_sankey(sessions: list[dict]) -> str:
     if tot_waste > 0:
         outcomes.append({"key": "waste", "label": "Avoidable waste", "usd": tot_waste, "color": "var(--cut)"})
 
-    W, H = 820, 260
-    pad_y, gap, nw = 28.0, 10.0, 14.0
+    W = 820
+    pad_y, gap, nw = 40.0, 10.0, 14.0
     x1, x2, x3 = 148.0, 403.0, 658.0
-    avail_h = H - 2.0 * pad_y
+    avail_h = 204.0
 
-    def _layout(nodes: list[dict], x: float) -> dict[str, dict]:
+    def _layout(nodes: list[dict], x: float, slot: float) -> dict[str, dict]:
+        """`slot`: the least height a node gets, so its label (one line above it, or two beside it) stays readable."""
         s_val = sum(n["usd"] for n in nodes) or 1.0
         usable = max(40.0, avail_h - gap * max(0, len(nodes) - 1))
         y = pad_y
@@ -898,12 +928,13 @@ def _svg_sankey(sessions: list[dict]) -> str:
         for n in nodes:
             nh = max(6.0, (n["usd"] / s_val) * usable)
             out[n["key"]] = {**n, "x": x, "y": y, "h": nh, "out_y": y, "in_y": y}
-            y += nh + gap
+            y += max(nh + gap, slot, nh + 18.0 if slot < 30 else 0.0)
         return out
 
-    a_pos = _layout(agents, x1)
-    p_pos = _layout(projs, x2)
-    o_pos = _layout(outcomes, x3)
+    a_pos = _layout(agents, x1, 32.0)
+    p_pos = _layout(projs, x2, 24.0)
+    o_pos = _layout(outcomes, x3, 32.0)
+    H = round(max(n["y"] + max(n["h"], 20.0) for pos in (a_pos, p_pos, o_pos) for n in pos.values()) + 16)
 
     parts = [
         f'<svg viewBox="0 0 {W} {H}" class="sankey-svg" role="img" aria-label="Money flow from agents to projects to productive spend and waste">',
@@ -1176,7 +1207,7 @@ def render_html(data: dict) -> str:
     prod_pct = max(0.0, 100.0 - waste_pct) if tot_usd > 0 else 100.0
 
     # Simulator initial projected score (all top wastes selected)
-    top_sim_wastes = data["wastes"][:6]
+    top_sim_wastes = sorted(data["wastes"], key=lambda w: -float(w["saving_usd"] or 0.0))[:6]      # a money tool: by money
     sim_save_init = min(waste_usd, sum(float(w["saving_usd"] or 0.0) for w in top_sim_wastes))
     proj_score = min(100.0, 100.0 * (after_usd + sim_save_init) / tot_usd) if tot_usd > 0 else 100.0
     ring_svg = _svg_efficiency_ring(prod_pct, proj_score)
@@ -1223,7 +1254,7 @@ def render_html(data: dict) -> str:
         biggest_html = (
             '<div class="callout" id="biggestCard">'
             '<div class="callout-top"><span class="eyebrow">Single biggest saving</span>'
-            f'<span class="chip warn num">{_e(_money(biggest["saving_usd"]))} · {_e(_tok(biggest["saving_tokens"]))} tok</span></div>'
+            f'<span class="chip warn num">{_e(_tok(biggest["saving_tokens"]))} tokens · {_e(_money(biggest["saving_usd"]))}</span></div>'
             f'<h3>{_e(biggest["title"])}</h3>'
             f'<div class="meta-line">{biggest["chats"]} chat{"s" if biggest["chats"] != 1 else ""} · Where: <b>{_e(biggest["where"])}</b></div>'
             f'<div class="fix-box"><div class="fix-txt"><b>Fix:</b> <code>{_e(biggest["what"])}</code></div>'
@@ -1358,8 +1389,8 @@ def render_html(data: dict) -> str:
 
     impact_rows = "".join(
         f'<tr><td>{_e(r["title"])}<div class="muted">{_e(r["source"])}</div></td>'
-        f'<td class="n num">{_e(_money(r["prev_usd"]))}</td>'
-        f'<td class="n num">{_e(_money(r["this_usd"]))}</td>'
+        f'<td class="n num">{_e(week.impact_size(r, "prev"))}</td>'
+        f'<td class="n num">{_e(week.impact_size(r, "this"))}</td>'
         f'<td><span class="pill {"ok" if r["status"] in ("helped", "holding") else "warn"}">'
         f'{"Working" if r["status"] == "helped" else "Holding" if r["status"] == "holding" else "Still happening"}'
         f'</span> {_e(r["note"])}</td></tr>'
@@ -1429,8 +1460,9 @@ def render_html(data: dict) -> str:
         for w in data["wastes"]
     }
     client_payload = {
-        "today": meta.get("generated_at", "")[:10],
+        "today": meta.get("today") or meta.get("generated_at", "")[:10],
         "initial_days": meta.get("days"),
+        "since": "" if meta.get("days") else meta.get("since") or "",
         "sessions": [
             {
                 "id": r["session_id"], "short": r["short_id"], "anchor": r["anchor"], "title": r["title"][:64],
@@ -1656,10 +1688,7 @@ details.drawer summary::-webkit-details-marker{{display:none}}
 <div class="filter-bar" aria-label="Dashboard filters">
   <div class="fgroup" id="rangeGroup">
     <span class="eyebrow" style="margin-right:4px">Window</span>
-    <button type="button" class="fpill{' active' if meta.get('days') == 7 else ''}" data-days="7">7d</button>
-    <button type="button" class="fpill{' active' if meta.get('days') == 30 else ''}" data-days="30">30d</button>
-    <button type="button" class="fpill" data-days="month">This month</button>
-    <button type="button" class="fpill{' active' if not meta.get('days') else ''}" data-days="all">All</button>
+    {_window_pills(meta)}
   </div>
   <div class="fgroup">
     <span class="eyebrow" style="margin-right:4px">Project</span>
@@ -1682,8 +1711,8 @@ details.drawer summary::-webkit-details-marker{{display:none}}
     <div class="score-body">
       <div id="effRingWrap">{ring_svg}</div>
       <div class="hero-metrics">
-        <div class="hm-box"><b class="num" id="kpiUsd" data-count="{tot_usd:.4f}">{_e(_money(tot_usd))}</b><span id="kpiTok">{_e(_tok(s["sent"]))} sent · {_e(_tok(s["output"]))} written</span></div>
-        <div class="hm-box {'warn' if waste_usd > 0 else 'ok'}"><b class="num" id="kpiWaste" data-count="{waste_usd:.4f}">{_e(_money(waste_usd))}</b><span id="kpiWasteSub">avoidable waste ({waste_pct:.0f}%)</span></div>
+        <div class="hm-box"><b class="num" id="kpiTok">{_e(_tok(s["sent"]))}</b><span>tokens sent · about <span class="num" id="kpiUsd" data-count="{tot_usd:.4f}">{_e(_money(tot_usd))}</span></span></div>
+        <div class="hm-box {'warn' if waste_usd > 0 else 'ok'}"><b class="num" id="kpiWasteTok">{_e(_tok(s["waste_tokens"]))}</b><span>tokens wasted · about <span class="num" id="kpiWaste" data-count="{waste_usd:.4f}">{_e(_money(waste_usd))}</span></span></div>
         <div class="hm-box ok"><b class="num" id="kpiAfter" data-count="{after_usd:.4f}">{_e(_money(after_usd))}</b><span id="kpiAfterSub">projected bill after fixes</span></div>
         <div class="hm-box"><b class="num" id="kpiChats">{s["chats"]} chats</b><span id="kpiAct">{_e(_hours_str(s["working_min"]))} · {s["projects"]} proj · {s["agents"]} agents</span></div>
       </div>
@@ -1879,9 +1908,9 @@ Counts: {s["turns"]} turns · {s["calls"]} model calls · {s["tools"]} tool call
   function filtered(){{
     var ref = DATA.today || (DATA.sessions[0] && DATA.sessions[0].date) || '';
     var cutoff = '';
-    if (state.days === '7' || state.days === '30') {{
+    if (Number(state.days) > 0) {{               // the last 7 days: today and the 6 before it, as the page was built
       var d = new Date(ref + 'T00:00:00Z');
-      if (!isNaN(d.getTime())) {{ d.setUTCDate(d.getUTCDate() - Number(state.days)); cutoff = d.toISOString().slice(0,10); }}
+      if (!isNaN(d.getTime())) {{ d.setUTCDate(d.getUTCDate() - Number(state.days) + 1); cutoff = d.toISOString().slice(0,10); }}
     }} else if (state.days === 'month' && ref.length >= 7) {{
       cutoff = ref.slice(0,7) + '-01';
     }}
@@ -1906,7 +1935,7 @@ Counts: {s["turns"]} turns · {s["calls"]} model calls · {s["tools"]} tool call
     var v = document.getElementById('ringScoreVal'), l = document.getElementById('ringScoreLbl'), pl = document.getElementById('ringProjLbl');
     if (v) v.textContent = String(Math.round(sc));
     if (l) l.textContent = sc >= 80 ? 'Efficient' : (sc >= 60 ? 'Moderate waste' : 'High waste');
-    if (pl) pl.textContent = pr > sc + 0.5 ? ('→ ' + Math.round(pr) + ' with fixes') : 'clean score';
+    if (pl) pl.textContent = pr > sc + 0.5 ? ('→ ' + Math.round(pr) + ' fixed') : 'clean score';
   }}
 
   function buildBarsSvg(rows){{
@@ -1995,18 +2024,19 @@ Counts: {s["turns"]} turns · {s["calls"]} model calls · {s["tools"]} tool call
     if (tp>0) outs.push({{ key:'productive', label:'Productive', usd:tp, color:'var(--keep)' }});
     if (tw>0) outs.push({{ key:'waste', label:'Avoidable waste', usd:tw, color:'var(--cut)' }});
 
-    var W=820, H=260, padY=28, gap=10, nw=14, x1=148, x2=403, x3=658, availH=H-2*padY;
-    function layout(nodes, x){{
+    var W=820, H=0, padY=40, gap=10, nw=14, x1=148, x2=403, x3=658, availH=204;
+    function layout(nodes, x, slot){{           // slot: the least height a node gets, so its label stays readable
       var sVal = nodes.reduce(function(s,n){{ return s+n.usd; }}, 0) || 1;
       var usable = Math.max(40, availH - gap*Math.max(0, nodes.length-1)), y = padY, res = {{}};
       nodes.forEach(function(n){{
         var nh = Math.max(6, (n.usd/sVal)*usable);
         res[n.key] = {{ key:n.key, label:n.label, usd:n.usd, waste:n.waste||0, color:n.color, x:x, y:y, h:nh, outY:y, inY:y }};
-        y += nh + gap;
+        H = Math.max(H, Math.round(y + Math.max(nh, 20) + 16));
+        y += Math.max(nh + gap, slot, slot < 30 ? nh + 18 : 0);
       }});
       return res;
     }}
-    var aP = layout(agents, x1), pP = layout(projs, x2), oP = layout(outs, x3);
+    var aP = layout(agents, x1, 32), pP = layout(projs, x2, 24), oP = layout(outs, x3, 32);
     var svg = sel('svg', {{ viewBox:'0 0 '+W+' '+H, class:'sankey-svg' }}, [
       sel('text', {{ x:x1+7, y:16, 'text-anchor':'middle', class:'svg-eyebrow', text:'AGENTS' }}),
       sel('text', {{ x:x2+7, y:16, 'text-anchor':'middle', class:'svg-eyebrow', text:'PROJECTS' }}),
@@ -2135,7 +2165,7 @@ Counts: {s["turns"]} turns · {s["calls"]} model calls · {s["tools"]} tool call
     animCanceled = true;
     var dates = rows.map(function(r){{ return r.date; }}).filter(Boolean).sort();
     var span = dates.length ? (dates[0] === dates[dates.length-1] ? dates[0] : dates[0]+' to '+dates[dates.length-1]) : 'no chats';
-    var wLbl = state.days==='all' ? 'All time' : (state.days==='month' ? 'This month' : 'Last '+state.days+' days');
+    var wLbl = state.days==='all' ? (DATA.since ? 'Since '+DATA.since : 'All time') : (state.days==='month' ? 'This month' : 'Last '+state.days+' days');
     var scope = wLbl + ' · ' + span + (state.project ? ' · '+state.project : '') + (state.agent ? ' · '+state.agent : '') + (state.day ? ' · '+state.day : '');
     document.getElementById('scopeBadge').textContent = scope;
     document.getElementById('baHeadline').textContent = money(usd)+' total · '+money(after)+' after fixes';
@@ -2144,9 +2174,9 @@ Counts: {s["turns"]} turns · {s["calls"]} model calls · {s["tools"]} tool call
     document.getElementById('baProdVal').textContent = money(after);
     document.getElementById('baWasteVal').textContent = money(wusd);
     document.getElementById('kpiUsd').textContent = money(usd);
-    document.getElementById('kpiTok').textContent = tok(sent)+' sent · '+tok(outT)+' written';
+    document.getElementById('kpiTok').textContent = tok(sent);
+    document.getElementById('kpiWasteTok').textContent = tok(rows.reduce(function(n,r){{ return n + (r.wtok||0); }}, 0));
     document.getElementById('kpiWaste').textContent = money(wusd);
-    document.getElementById('kpiWasteSub').textContent = 'avoidable waste ('+Math.round(wp)+'%)';
     document.getElementById('kpiChats').textContent = rows.length+' chats';
     document.getElementById('kpiAct').textContent = hrs(mins)+' · '+pList.length+' proj · '+aList.length+' agents';
     document.getElementById('navSessCount').textContent = String(rows.length);
@@ -2270,22 +2300,23 @@ Counts: {s["turns"]} turns · {s["calls"]} model calls · {s["tools"]} tool call
     }}
     var slice = matched.slice(0, sessLimit);
     var trs = slice.map(function(r){{
-      var idCell = r.report_file
-        ? el('a', {{ href:r.report_file, class:'slink', text:(r.id||'').slice(0,10) }})
-        : el('span', {{ class:'num', text:(r.id||'').slice(0,10) }});
-      var gTxt = r.guard_stops ? (r.guard_stops+' stopped') : (r.guard_asks ? (r.guard_asks+' asked') : '—');
+      var idCell = r.report
+        ? el('a', {{ href:r.report, class:'slink num', text:r.short || (r.id||'').slice(0,10) }})
+        : el('span', {{ class:'num', text:r.short || (r.id||'').slice(0,10) }});
+      var g = r.g || {{}};
+      var gTxt = !g.guarded ? '—' : (g.blocked || g.asked) ? ((g.blocked||0)+' stop / '+(g.asked||0)+' ask') : 'guarded';
       return el('tr', {{ id:r.anchor || '' }}, [
         el('td', {{ class:'num', text:r.date || '' }}),
         el('td', null, [idCell]),
         el('td', {{ text:r.agent_label || r.agent || '' }}),
         el('td', {{ text:r.project || '' }}),
         el('td', {{ text:(r.title || '').slice(0,72) }}),
-        el('td', {{ class:'n num', text:hrs(r.working_min || 0) }}),
+        el('td', {{ class:'n num', text:hrs(r.min || 0) }}),
         el('td', {{ class:'n num', text:String(r.tools || 0) }}),
-        el('td', {{ class:'n num', text:tok(r.sent_tokens || 0) }}),
+        el('td', {{ class:'n num', text:tok(r.sent || 0) }}),
         el('td', {{ class:'n num', text:money(r.usd || 0) }}),
-        el('td', {{ class:'n num warn', text:money(r.waste_usd || 0) }}),
-        el('td', {{ class:r.guard_stops ? 'bad' : 'muted', text:gTxt }})
+        el('td', {{ class:'n num warn', text:money(r.wusd || 0) }}),
+        el('td', {{ class:g.blocked ? 'bad' : g.asked ? 'warn' : g.guarded ? 'ok' : 'muted', text:gTxt }})
       ]);
     }});
     if (matched.length > slice.length) {{
@@ -2415,6 +2446,7 @@ Counts: {s["turns"]} turns · {s["calls"]} model calls · {s["tools"]} tool call
 
 
 def _atomic_write_html(path: Path, text: str) -> None:
+    from .guard_store import _again
     if path.is_symlink():
         raise OSError(f"Refusing to overwrite symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2423,7 +2455,7 @@ def _atomic_write_html(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
             f.write(text)
-        os.replace(tmp, path)
+        _again(lambda: os.replace(tmp, path))
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -2453,7 +2485,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = ap.parse_args(list(argv or []))
     except SystemExit as e:
-        return int(e.code or 2)
+        return int(e.code or 0)
 
     eff_days = args.days if (args.days is not None or args.since or args.all) else 30
     if not args.json and sys.stderr.isatty():
@@ -2471,6 +2503,9 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OverflowError) as e:
         print(f"sessioncost insights: {e}", file=sys.stderr)
         return 2
+    if not data["sessions"] and (msg := no_such_project(args.project, " in this window")):
+        print(f"sessioncost insights: {msg}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps(data, indent=1, ensure_ascii=False))

@@ -5,11 +5,13 @@ Plain code on the user's disk: no tokens, nothing sent anywhere, nothing written
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import rules as rulesmod
+from .names import claude_dir
 
 MAX_CHARS = 400_000          # a bigger file is not an instruction file worth quoting
 # where each agent keeps a named helper's own file (helper_agent.py has the formats, from each agent's docs)
@@ -76,9 +78,23 @@ class Workspace:
         out = [p for _, p in rulesmod.files(self.agent, self.cwd, self.home)]
         for w in logged:
             p = Path(w) if Path(w).is_absolute() or not self.cwd else Path(self.cwd) / w
-            if p.is_file() and p.suffix.lower() in (".md", ".mdc", ".txt") and p not in out:
+            if p.suffix.lower() in (".md", ".mdc", ".txt") and p not in out and self._may_read(p) and p.is_file():
                 out.append(p)
         return out
+
+    def _may_read(self, p: Path) -> bool:
+        """A chat log can name any file: only one in the project, a folder above it (agents load those too), the home folder
+        or Claude Code's own folder is read. The name is judged before anything is opened (it may be on another computer),
+        then the place a link leads to."""
+        plain = lambda q: Path(os.path.normcase(os.path.normpath(q)))
+        real = lambda q: Path(os.path.normcase(Path(q).resolve()))
+        cwd = [Path(self.cwd)] if self.cwd else []
+        try:
+            roots = {f(r) for r in (self.home, claude_dir(self.home), *cwd) for f in (plain, real)}
+            above = {d for c in cwd for f in (plain, real) for d in f(c).parents}
+            return all(q.parent in above or any(q.is_relative_to(r) for r in roots) for q in (f(p) for f in (plain, real)))
+        except (OSError, ValueError, RuntimeError):
+            return False
 
     def find(self, pattern: str | re.Pattern, files: list[Path] | None = None, flags=re.I) -> list[Line]:
         rx = re.compile(pattern, flags) if isinstance(pattern, str) else pattern

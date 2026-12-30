@@ -6,7 +6,7 @@ import json
 import re
 
 from .guard_decide import _fail_key, step_of
-from .guard_store import _read, _write, append_log, state_path
+from .guard_store import _write, append_log, chat_state, ext, state_path
 
 
 TOOL_LOOKUPS = {"ToolSearch", "tool_search", "tool_search_tool", "get_mcp_tools"}   # Claude, Codex, Copilot, Cursor
@@ -41,12 +41,17 @@ def counted_signs(a, signs: list[str], cwd: str, text: str | None = None) -> lis
     if own_tool_list(a):                      # the agent's own tool list reads like orders; MCP ones are checked at start
         signs = [s for s in signs if s != "injection"]
     read = _read_paths(a)
-    if read and own_tests_only(a, cwd):       # the project's own tests hold attack text and hidden characters on
-        signs = [s for s in signs if s not in ("injection", "hidden_text")]   # purpose (owner 2026-11-21)
-    elif read and all(instruction_file(p) for p in read):
+    own = bool(signs) and own_files(a, cwd)
+    if own:                                   # a cloned repo's files: someone else wrote them (security review R10)
+        from .guard_authors import others_wrote
+        a.foreign = others_wrote(read or [cwd], cwd)
+        own = not a.foreign
+    if read and own_tests_only(a, cwd) and not getattr(a, "foreign", False):   # the project's own tests hold attack
+        signs = [s for s in signs if s not in ("injection", "hidden_text")]   # text and hidden characters on purpose
+    elif read and all(instruction_file(p) for p in read):                      # (owner 2026-11-21)
         signs = [s for s in signs if s != "injection"]   # a rules file holds orders by design; hidden characters in
                                                          # it still count: the agent loads it as its own rules
-    if "injection" in signs and text is not None and own_files(a, cwd) and not real_attack(text, read):
+    if "injection" in signs and text is not None and own and not real_attack(text, read):
         signs = [s for s in signs if s != "injection"]   # own notes: ordinary instructions, or an attack only quoted
     return signs
 
@@ -75,33 +80,52 @@ def note_result(st: dict, a, signs: list[str], cwd: str, to_agent: bool = False,
 
 def on_post(inp: dict) -> dict | None:
     sid = inp.get("session_id")
-    st = _read(state_path(sid), None)
+    st = chat_state(sid)
     if not st:
         return None
     from . import risks
     from .guard import _project
+    from .guard_input import result_step
+    from .risk_shell import handed_keys
     from .textflags import addresses_agent, injection_quote, injection_signs, secret_value
     a = step_of(str(inp.get("tool_name") or ""), inp.get("tool_input") or {}, str(inp.get("tool_use_id") or ""))
     cwd = _project(inp)
     resp = inp.get("tool_response")
     text = resp if isinstance(resp, str) else json.dumps(resp, ensure_ascii=False) if resp is not None else ""
     own, tools = a.kind in ("edit", "write"), own_tool_list(a)
-    signs = counted_signs(a, injection_signs(text), cwd, text)
-    a.result_flags = signs
+    ran = result_step(a, inp, cwd)            # with its folder, when it ran outside the project
+    signs = counted_signs(ran, injection_signs(text), cwd, text)
+    ran.label = a.label
+    a.foreign, a.result_flags = getattr(ran, "foreign", False), signs
+    ran.foreign, ran.result_flags = a.foreign, signs
     changed = False
-    if secret_value(text) and not own_tests_only(a, cwd):   # a key in a result: it is in the chat now; sending out
+    if secret_value(text) and not own_tests_only(ran, cwd):   # a key in a result: it is in the chat now; sending out
                                               # asks from here on (a project test's fake key does not count)
         st["key_seen"] = {"id": a.id, "what": (a.label or a.tool).replace("`", "")[:80]}
         append_log(sid, {"event": "key_seen", "id": a.id, "tool": a.tool})
         changed = True
-    a.risks = [m for m in risks.watch_marks(a, cwd) if not risks._allowed(a, m, risks.read_allow(cwd), cwd)]
+    elif a.kind == "command" and not st.get("key_seen") and handed_keys(a.target or ""):
+        # R3 (12-22): --env-file .env passed, but the program may have printed a key in a form the result check
+        # misses: sending data out asks from here on, as after a key was seen
+        st["key_seen"] = {"id": a.id, "what": "a program started with your .env keys", "env": True}
+        append_log(sid, {"event": "keys_handed", "id": a.id, "tool": a.tool})   # not "key_seen": the report
+                                              # counts those as keys shown in a result
+        changed = True
+    a.risks = ran.risks = [m for m in risks.watch_marks(ran, cwd) if not risks._allowed(a, m, risks.read_allow(cwd), cwd)]
     had = st.get("untrusted")
-    if note_result(st, a, signs, cwd, not own and not tools and addresses_agent(text), not inp.get("_no_text")):
+    if note_result(st, ran, signs, cwd, not own and not tools and addresses_agent(text), not inp.get("_no_text")):
         changed = True
         if signs:
-            append_log(sid, {"event": "injection", "id": a.id, "tool": a.tool, "signs": signs})
+            ext("logged", sid, append_log(sid, {"event": "injection", "id": a.id, "tool": a.tool, "signs": signs}), inp)
         elif st.get("untrusted") is not had:
-            append_log(sid, {"event": "untrusted", "id": a.id, "tool": a.tool})
+            ext("logged", sid, append_log(sid, {"event": "untrusted", "id": a.id, "tool": a.tool}), inp)
+    if ext("note_read", st, a, cwd, default=False):
+        changed = True
+    if (getattr(a, "args", None) or {}).get("_browser"):      # VS Code's browser: a click or a redirect may have moved the page
+        from .risk_agents import note_page
+        was = st.get("pages")
+        note_page(st, a)
+        changed = changed or st.get("pages") != was
     if st.get("fails") and not inp.get("_failed") and (a.kind in ("edit", "write") or (a.kind == "command" and _fail_key(a.target) in st["fails"])):
         st["fails"] = {} if a.kind != "command" else {k: v for k, v in st["fails"].items() if k != _fail_key(a.target)}
         changed = True                        # a file changed (a fair new try), or the command passed
@@ -115,7 +139,7 @@ def on_post(inp: dict) -> dict | None:
     keys = (st.get("asked") or {}).pop(a.id, None)
     if keys is not None:                      # it ran, so you allowed it: remember for the rest of this chat
         st["learned"] = sorted(set(st.get("learned", [])) | set(keys))
-        append_log(sid, {"event": "allowed", "id": a.id, "learned": keys})
+        ext("logged", sid, append_log(sid, {"event": "allowed", "id": a.id, "learned": keys}), inp)
         changed = True
     if changed:
         _write(state_path(sid), st)
@@ -144,7 +168,11 @@ def _injection_warning(a, signs: list[str], quote: str, strict: bool) -> str:
     line = (f"SessionCost guard: {what}; its result has {found}" + (f': "{quote}"' if quote else "") + ". "
             f"Nothing was stopped. {until}, risky steps (push, delete, install, sending data out, secrets, the agent's "
             f"rules) will be blocked.{rule_for(['injected'])}")
-    if not strict:
+    if getattr(a, "foreign", False):          # security review R10
+        line += " This file came with the repo from other authors (not you), so it is treated as data."
+        if not strict:
+            line += ' If you trust that repo, just say "go on".'
+    elif not strict:
         line += ' Your own file or script? Just say "go on". If not, check where that text came from.'
     return line
 

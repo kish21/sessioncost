@@ -20,9 +20,18 @@ def claude_dir() -> Path:
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 
 
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+
+
 def _hash_dir(root: Path, limit: int = 400) -> str:
+    # Folders an agent never loads are not walked: a plugin holding an editor's node_modules (21,960 files) made the
+    # chat-start hook pass Codex's 10 s (owner, 2026-12-21). Same files, same order as before: same fingerprint.
+    found = []
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+        found += [Path(d) / f for f in files]
     h, n = hashlib.sha256(), 0
-    for p in sorted(root.rglob("*")):
+    for p in sorted(found):
         if n >= limit:
             break
         try:
@@ -59,7 +68,7 @@ RULE_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursor
 LOADED_MAX = 200
 
 
-def loaded_at_start(cwd: str) -> list[tuple[str, Path]]:
+def loaded_at_start(cwd: str, agent: str = "claude") -> list[tuple[str, Path]]:
     """(name, path) of what the agent reads with the chat, before any tool runs: the rules files in the project and
     the folders above it (up to, not including, your home folder), your own rules, the agent's memory for this
     project, and each skill's SKILL.md (its description is in the chat from the start). A tool never shows them to
@@ -72,41 +81,56 @@ def loaded_at_start(cwd: str) -> list[tuple[str, Path]]:
             break
         for f in RULE_FILES:
             out.append((d / f))
-        rules = d / ".cursor" / "rules"
-        if rules.is_dir():
-            out += sorted(rules.glob("*.md*"))
+        for rules in (d / ".cursor" / "rules", d / ".github" / "instructions"):
+            out += sorted(rules.glob("*.md*")) if rules.is_dir() else []
     from .readers.copilot import copilot_home
     out += [cd / "CLAUDE.md", Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "AGENTS.md",
-            copilot_home() / "copilot-instructions.md"]
+            copilot_home() / "copilot-instructions.md", Path.home() / ".gemini" / "GEMINI.md"]
     if cwd:
         mem = cd / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / "memory"
         if mem.is_dir():
             out += sorted(mem.glob("*.md"))
-    skills = [cd / "skills", here / ".claude" / "skills"]
+    from .guard_skills import skill_dirs
+    skills = [*skill_dirs(cwd, agent), cd / "skills", here / ".claude" / "skills"]
     for e in (v for vs in (_read(cd / "plugins" / "installed_plugins.json", {}).get("plugins") or {}).values()
               for v in (vs if isinstance(vs, list) else [vs])):
         skills.append(Path(str((e or {}).get("installPath") or "")) / "skills")
     for base in skills:
         if str(base) not in ("skills", ".") and base.is_dir():
             out += sorted(base.glob("*/SKILL.md"))
-    return [(show(p), p) for p in dict.fromkeys(out) if p.is_file()][:LOADED_MAX]
+    return [(show(p), p) for p in dict.fromkeys(out) if os.path.isfile(p)][:LOADED_MAX]     # Path.is_file can raise
+
+
+def _project(inp: dict) -> str:
+    from .guard_switch import _project as project          # it loads this module's neighbours
+    return project(inp)
+
+
+def _yours(p: Path) -> bool:
+    """A rules file you wrote: no skill, not the agent's own memory, and git names no other author."""
+    from .guard_authors import others_wrote
+    return p.name != "SKILL.md" and p.parent.name != "memory" and not others_wrote([str(p)], str(p.parent))
 
 
 def _scan_loaded(st: dict, inp: dict) -> str:
     """Signs of a prompt injection in what the chat loads at the start: the whole chat is judged as after one."""
+    from .guard_scan import real_attack
     from .textflags import injection_signs
-    cwd, found = str(inp.get("cwd") or ""), []
-    try:
-        for name, p in loaded_at_start(cwd):
+    cwd, found = _project(inp), []
+    for name, p in loaded_at_start(cwd, inp.get("_agent") or "claude"):
+        try:                                                  # one file that cannot be read hides none of the others
             if p.stat().st_size <= SCRIPT_MAX:
                 text = p.read_text(encoding="utf-8", errors="replace")
                 if p.name == "SKILL.md":                      # until it is used, only its description is in the chat
                     m = re.match(r"\s*---\s*\n(.*?)\n---", text, re.S)
                     text = m.group(1) if m else ""
-                if signs := injection_signs(text):
+                signs = injection_signs(text)
+                if "injection" in signs and _yours(p) and not real_attack(text):
+                    signs = [s for s in signs if s != "injection"]      # as guard_post.counted_signs: your own rules hold orders
+                if signs:
                     found.append((name, signs))
-    except OSError:
-        pass
+        except OSError:
+            continue
     if not found:
         return ""
     names = [n for n, _ in found]
@@ -117,7 +141,8 @@ def _scan_loaded(st: dict, inp: dict) -> str:
 
 
 # ---- MCP tool descriptions: the agent gets them from the server when the chat starts, never through a tool ----
-MCP_WAIT = 5.0          # seconds a server has to answer; a slower one is skipped and named
+MCP_LINE = 4_000_000     # bytes: a longer line is no answer, and reading stops there
+MCP_WAIT = 4.0          # with closing it, inside the 10 s of the chat-start hook; seconds a server has to answer; a slower one is skipped and named
 MCP_MAX = 12
 
 
@@ -154,20 +179,61 @@ def _claude_mcp(cwd: str, approved_only: bool = True, plugins: bool = True) -> d
     return servers
 
 
+def _toml(text: str) -> dict:
+    try:
+        import tomllib
+    except ImportError:                       # Python 3.10
+        return _toml_lite(text)
+    return tomllib.loads(text)
+
+
+def _toml_lite(text: str) -> dict:
+    """The tables, strings, numbers, lists and inline tables Codex's settings use; a value of another form is left out."""
+    import ast
+    word = r"""(?:[\w-]+|"[^"]*"|'[^']*')"""
+    parts = lambda key: [w.strip("\"'") for w in re.findall(word, key)]
+    out: dict = {}
+    table, lines = out, iter(text.splitlines())
+
+    def value(raw: str):
+        bits = re.split(r"""("(?:[^"\\]|\\.)*"|'[^']*')""", raw)             # every second one is a string
+        for i, b in enumerate(bits):
+            if i % 2:
+                bits[i] = repr(b[1:-1]) if b[0] == "'" else b
+            else:
+                b = re.sub(r"\b(true|false)\b", lambda m: m.group(1).title(), b.split("#")[0])
+                bits[i] = re.sub(r"\s*=\s*", ":", re.sub(r"([\w-]+)(?=\s*=)", r'"\1"', b))
+        return ast.literal_eval("".join(bits).strip())
+    for ln in lines:
+        if m := re.match(rf"\s*\[\s*({word}(?:\s*\.\s*{word})*)\s*\]\s*(?:#.*)?$", ln):
+            table = out
+            for w in parts(m.group(1)):
+                table = table.setdefault(w, {})
+        elif m := re.match(rf"\s*({word})\s*=\s*(.+)$", ln):
+            raw = m.group(2)
+            while raw.count("[") > raw.count("]") and (more := next(lines, None)) is not None:
+                raw += " " + more.split(" #")[0]
+            try:
+                table[parts(m.group(1))[0]] = value(raw)
+            except (ValueError, SyntaxError):
+                continue
+    return out
+
+
 def mcp_servers(cwd: str, agent: str = "claude") -> dict[str, dict]:
     """{name: config} of the MCP servers the agent starts for a chat in this folder ({} for an agent not read yet)."""
     if agent == "codex":
         try:
-            import tomllib
             f = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
-            found = (tomllib.loads(f.read_text(encoding="utf-8")).get("mcp_servers") or {}) if f.is_file() else {}
+            found = (_toml(f.read_text(encoding="utf-8")).get("mcp_servers") or {}) if f.is_file() else {}
         except Exception:
             return {}
         return {n: {**c, "_from": "codex"} for n, c in found.items() if isinstance(c, dict) and c.get("enabled", True)}
     if agent == "cursor":
         out = {}
-        for f in (Path.home() / ".cursor" / "mcp.json", Path(cwd or ".") / ".cursor" / "mcp.json"):
-            out.update({n: {**c, "_from": "cursor"} for n, c in (_read(f, {}).get("mcpServers") or {}).items() if isinstance(c, dict)})
+        for f, proj in ((Path.home() / ".cursor" / "mcp.json", False), (Path(cwd or ".") / ".cursor" / "mcp.json", True)):
+            out.update({n: {**c, "_from": "cursor", **({"_project": True} if proj else {})}
+                        for n, c in (_read(f, {}).get("mcpServers") or {}).items() if isinstance(c, dict)})
         return out
     if agent == "antigravity":
         return _antigravity_mcp(cwd)
@@ -192,8 +258,10 @@ def _copilot_mcp(cwd: str) -> dict[str, dict]:
         if (d / ".git").exists():
             break
     for f in ([dirs[-1] / ".github" / "mcp.json"] if dirs else []) + [d / ".mcp.json" for d in reversed(dirs)]:
-        out.update({n: {**c, "_from": f"copilot-project:{f.relative_to(dirs[-1]).as_posix()}"} for n, c in servers(_read(f, {})).items()})
-    return out
+        out.update({n: {**c, "_from": f"copilot-project:{f.relative_to(dirs[-1]).as_posix()}", "_project": True}
+                    for n, c in servers(_read(f, {})).items()})
+    from .guard_vscode import mcp_configs
+    return {**out, **{n: c for n, c in mcp_configs(cwd).items() if n not in out}}
 
 
 def _gemini_config() -> Path:
@@ -223,7 +291,7 @@ def _antigravity_mcp(cwd: str) -> dict[str, dict]:
             on = (mine.get(p.name) or {}).get("enabled")
             if on is False or (on is None and _read(p / "plugin.json", {}).get("disabled") is True):
                 continue
-            out.update({n: {**c, "_from": f"antigravity-plugin:{p.name}", "_root": str(p)}
+            out.update({n: {**c, "_from": f"antigravity-plugin:{p.name}", "_root": str(p), **({"_project": True} if root != g else {})}
                         for n, c in (_read(p / "mcp_config.json", {}).get("mcpServers") or {}).items() if isinstance(c, dict)})
     return out
 
@@ -231,6 +299,13 @@ def _antigravity_mcp(cwd: str) -> dict[str, dict]:
 def _expand(s: str, conf: dict) -> str:
     s = s.replace("${CLAUDE_PLUGIN_ROOT}", conf.get("_root", ""))
     return re.sub(r"\$\{(\w+)(?::-([^}]*))?\}", lambda m: os.environ.get(m.group(1), m.group(2) or ""), s)
+
+
+_RUN_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME",
+            "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE",
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+            "USER", "USERNAME", "LOGNAME", "SHELL", "LANG", "TERM", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+            "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
 
 
 def mcp_tools(conf: dict, cwd: str, wait: float | None = None) -> dict | None:
@@ -242,7 +317,9 @@ def mcp_tools(conf: dict, cwd: str, wait: float | None = None) -> dict | None:
     import threading
     if conf.get("type", "stdio") != "stdio" or not conf.get("command") or conf.get("url") or conf.get("serverUrl"):
         return None
-    env = {**os.environ, **{str(k): _expand(str(v), conf) for k, v in (conf.get("env") or {}).items()}}
+    # only what a program needs to start, plus the server's own env: never the user's keys (outside review 12-22)
+    base = {k: v for k, v in os.environ.items() if k.upper() in _RUN_ENV or k.upper().startswith(("XDG_", "LC_"))}
+    env = {**base, **{str(k): _expand(str(v), conf) for k, v in (conf.get("env") or {}).items()}}
     cmd = [_expand(str(conf["command"]), conf), *(_expand(str(x), conf) for x in conf.get("args") or [])]
     cmd[0] = shutil.which(cmd[0], path=env.get("PATH")) or cmd[0]
     win = os.name == "nt"
@@ -255,8 +332,12 @@ def mcp_tools(conf: dict, cwd: str, wait: float | None = None) -> dict | None:
     lines: queue.Queue = queue.Queue()
     def read() -> None:
         with p.stdout:
-            for x in iter(p.stdout.readline, b""):
+            for _ in range(2000):
+                x = p.stdout.readline(MCP_LINE)
+                if not x or len(x) >= MCP_LINE:
+                    break                     # its end, or no line break in sight: never more than this in memory
                 lines.put(x)
+            lines.put(b"")
 
     threading.Thread(target=read, daemon=True).start()
     end = time.monotonic() + (MCP_WAIT if wait is None else wait)
@@ -268,7 +349,10 @@ def mcp_tools(conf: dict, cwd: str, wait: float | None = None) -> dict | None:
     def answer(mid: int) -> dict | None:
         while (left := end - time.monotonic()) > 0:
             try:
-                m = json.loads(lines.get(timeout=left))
+                line = lines.get(timeout=left)
+                if not line:
+                    return None               # it said all it will say
+                m = json.loads(line)
             except queue.Empty:
                 return None
             except ValueError:
@@ -297,7 +381,7 @@ def mcp_tools(conf: dict, cwd: str, wait: float | None = None) -> dict | None:
     finally:
         try:
             if win:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, timeout=5,
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, timeout=3,
                                creationflags=0x08000000)
             else:
                 os.killpg(p.pid, 9)
@@ -305,7 +389,7 @@ def mcp_tools(conf: dict, cwd: str, wait: float | None = None) -> dict | None:
             pass
         try:
             p.kill()
-            p.wait(timeout=2)
+            p.wait(timeout=1)
         except (OSError, subprocess.TimeoutExpired):
             pass
         try:
@@ -339,13 +423,19 @@ def _scan_mcp(st: dict, inp: dict) -> str:
     chat and risky steps are stopped, as after a poisoned file."""
     from concurrent.futures import ThreadPoolExecutor
     from .textflags import injection_signs
-    cwd = str(inp.get("cwd") or "")
+    cwd = _project(inp)
     try:
         servers = dict(list(mcp_servers(cwd, inp.get("_agent") or "claude").items())[:MCP_MAX])
     except Exception:
         return ""
+    # a project's own servers (Cursor, Copilot, Antigravity) are not started here: those agents ask the user first and
+    # keep the answer where it cannot be read; a cloned repo's config could run any command (outside review 12-22)
+    held = [n for n, c in servers.items() if c.get("_project")]
+    servers = {n: c for n, c in servers.items() if not c.get("_project") and not c.get("_held")}
+    wait_note = (f" Project MCP servers not started until you approve them in the agent, so their tool descriptions "
+                 f"were not checked: {', '.join(held)}.") if held else ""
     if not servers:
-        return ""
+        return wait_note
     with ThreadPoolExecutor(len(servers)) as pool:
         got = dict(zip(servers, pool.map(lambda n: mcp_tools(servers[n], cwd), servers)))
     bad, signs = {}, set()
@@ -356,7 +446,8 @@ def _scan_mcp(st: dict, inp: dict) -> str:
                 signs |= set(s)
     skipped = [n for n, r in got.items() if r is None]
     append_log(inp.get("session_id"), {"event": "mcp_scan", "servers": len(servers), "skipped": skipped})
-    note = f" Tool descriptions not checked: {', '.join(skipped)} (an online server, or no answer in {MCP_WAIT:g} s)." if skipped else ""
+    note = (f" Tool descriptions not checked: {', '.join(skipped)} (an online server, or no answer in {MCP_WAIT:g} s)."
+            if skipped else "") + wait_note
     if not bad:
         return note
     where = [f"the MCP server {n} ({', '.join(t[:3])})" for n, t in bad.items()]
@@ -372,19 +463,24 @@ def _scan_mcp(st: dict, inp: dict) -> str:
 
 
 def _take_inventory(st: dict, inp: dict) -> str:
-    return _scan_loaded(st, inp) + _scan_mcp(st, inp) + _inventory_note(st, inp)
+    from .guard_allowfile import note           # the project's allow file, when you have not approved it
+    return _scan_loaded(st, inp) + _scan_mcp(st, inp) + _inventory_note(st, inp) + note(_project(inp))
 
 
 def _inventory_note(st: dict, inp: dict) -> str:
     """Compare what this chat can load with the last chat in this folder; remember what is new or changed."""
-    cwd = str(inp.get("cwd") or "")
+    from . import guard_skills
+    cwd, agent = _project(inp), inp.get("_agent") or "claude"
     try:
-        now = inventory(cwd)
+        now = inventory(cwd) if agent == "claude" else guard_skills.inventory(cwd, agent)
     except Exception:
         return ""
     allp = home() / "inventory.json"
     every = _read(allp, {})
     key = os.path.normcase(os.path.normpath(cwd)) if cwd else "?"
+    if agent != "claude":
+        key += f"|{agent}"                    # each agent loads its own: compared with its own last chat
+        st["skill_reads"] = True              # it opens a skill's SKILL.md; Claude Code has a tool for it
     before = every.get(key)
     every[key] = now
     _write(allp, every)

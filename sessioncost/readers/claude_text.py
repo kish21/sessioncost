@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 
 from ..model import Added, Event, Usage
-from ._util import clean_cmd
+from .describe import describe, short  # noqa: F401 (the readers take describe from here)
 
 
 # Text the harness puts into a `user` row. Never shown as something the user typed.
@@ -127,20 +127,6 @@ def _added(a: dict, after_call: int) -> Added | None:
     return None
 
 
-KINDS = {
-    "Read": "read", "NotebookRead": "read",
-    "Grep": "search", "Glob": "search", "LS": "search", "ToolSearch": "search",
-    "Edit": "edit", "MultiEdit": "edit", "NotebookEdit": "edit",
-    "Write": "write",
-    "Bash": "command", "PowerShell": "command", "BashOutput": "command", "KillShell": "command",
-    "Monitor": "command", "TaskStop": "command",
-    "WebSearch": "web", "WebFetch": "web",
-    "Agent": "helper", "Task": "helper", "SendMessage": "helper",
-    "AskUserQuestion": "question", "ExitPlanMode": "question",
-    "Skill": "skill", "TodoWrite": "plan", "TaskCreate": "plan", "TaskUpdate": "plan",
-}
-
-
 def ts(s) -> datetime | None:
     if not s:
         return None
@@ -148,15 +134,6 @@ def ts(s) -> datetime | None:
         return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
     except ValueError:
         return None
-
-
-def short(s: str, n: int = 160) -> str:
-    s = re.sub(r"\s+", " ", str(s or "")).strip()
-    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
-
-
-def _name(p) -> str:
-    return str(p or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
 
 
 def _result_text(block: dict) -> str:
@@ -186,53 +163,14 @@ def _usage(u: dict) -> Usage:
 
 
 def _merge_usage(a: Usage, b: Usage) -> None:
-    """Rows of one reply repeat the same usage; keep the largest of each field (a streamed row may be partial)."""
-    for f in ("fresh_input", "cache_write_5m", "cache_write_1h", "cache_read", "output"):
+    """Rows of one reply repeat the same usage; keep the largest of each field (a streamed row may be partial). The two
+    kinds of cache write are one number split in two: both come from one row, the fullest, or the one that knows the split."""
+    for f in ("fresh_input", "cache_read", "output"):
         setattr(a, f, max(getattr(a, f), getattr(b, f)))
     if b.thinking is not None:
         a.thinking = max(a.thinking or 0, b.thinking)
-    a.write_split_known = a.write_split_known and b.write_split_known
-
-
-def _command_text(cmd: str) -> str:
-    return clean_cmd(cmd)
-
-
-def describe(tool: str, inp: dict) -> tuple[str, str, str]:
-    """(kind, plain-words label, target) for one tool use."""
-    kind = KINDS.get(tool, "other")
-    f = inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or ""
-    if kind == "read":
-        return kind, f"read `{_name(f)}`", str(f)
-    if tool == "Write":
-        return kind, f"wrote `{_name(f)}`", str(f)
-    if kind == "edit":
-        return kind, f"edited `{_name(f)}`", str(f)
-    if kind == "search":
-        q = inp.get("pattern") or inp.get("query") or f
-        return kind, f"searched for `{short(q, 50)}`", str(q)
-    if kind == "command":
-        c = str(inp.get("command") or inp.get("description") or "")
-        return kind, f"ran `{_command_text(c)}`" if c else f"used {tool}", c
-    if tool == "WebSearch":
-        return kind, f"searched the web: {short(inp.get('query'), 60)}", str(inp.get("query") or "")
-    if tool == "WebFetch":
-        return kind, f"opened a web page: {short(inp.get('url'), 60)}", str(inp.get("url") or "")
-    if kind == "helper":
-        d = inp.get("description") or inp.get("subagent_type") or ""
-        return kind, f"started a helper: {short(d, 60)}", str(d)
-    if kind == "question":
-        n = len(inp.get("questions") or []) or 1
-        return kind, (f"asked you {n} question{'s' if n > 1 else ''}" if tool == "AskUserQuestion"
-                      else "showed you a plan to approve"), ""
-    if kind == "skill":
-        args = f" ({short(inp.get('args'), 40)})" if inp.get("args") else ""     # "high": skill-cost reads the effort
-        return kind, f"loaded the skill `{inp.get('skill', '')}`{args}", str(inp.get("skill") or "")
-    if kind == "plan":
-        return kind, "updated its to-do list", ""
-    if tool.startswith("mcp__"):          # the arguments, so the watch list can check them (a key in a body, a path)
-        return "other", f"used {tool.split('__')[-1]} ({tool.split('__')[1]})", json.dumps(inp, ensure_ascii=False)[:4000]
-    return kind, f"used {tool}", ""
+    if (b.cache_write, b.write_split_known) > (a.cache_write, a.write_split_known):
+        a.cache_write_5m, a.cache_write_1h, a.write_split_known = b.cache_write_5m, b.cache_write_1h, b.write_split_known
 
 
 def _written(tool: str, inp: dict) -> int:

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import fixes as fixmod
 from . import rules
-
+from .chat_store import _load, _save, base, chat_file, start_folder  # noqa: F401 (fixer_store.<name> for other modules)
 
 
 LONG_CHAT = fixmod.LONG_CHAT            # the report's long-chat check (a long chat carried on after a break)
@@ -25,11 +25,11 @@ KEEP_SEEN = 60                          # chats remembered per project for verif
 NOTE_MAX_AGE_S = 2 * 86400              # a to-do list older than this is not shown
 CHAT_KEEP_S = 7 * 86400
 # Not annoying (proposed numbers, owner 2026-11-05 "build it"): the list in the chat is one line; smaller waste waits
-# for `sessioncost fix`; one list a chat unless something big turns up; an item offered and not fixed stays quiet in
-# that project for a week.
+# for `sessioncost fix`; one list a day in a chat unless something big turns up; an item shown in a chat stays quiet in
+# that chat for a day, and a new chat starts fresh (owner, 2026-12-20: a week of quiet in the project looked broken).
 MIN_TIP_TOKENS = 2_000
 BIG_TIP_TOKENS = 20_000
-OFFER_QUIET_S = 7 * 86400
+TIP_QUIET_S = 86400
 # What SessionCost already checks for: the agent is told, so at a handover it reports only what is new.
 KNOWN = ["unused connected tools (MCP servers, connectors)", "Claude Code's unused Artifact and Workflow tools",
          "re-reading files that did not change", "rewriting whole files instead of editing", "retrying a failing command",
@@ -55,11 +55,21 @@ def asks_handover(prompt: str) -> bool:
     return any(not _MENTION.search(prompt[:m.start()]) for m in HANDOVER_ASK.finditer(prompt or ""))
 
 
+# "write a handover", "make me a short handover"; not "write a handover page" or "write the handover test"
+HANDOVER_WRITE = re.compile(r"\b(?:write|make|create|prepare|update)\s+(?:me\s+)?(?:(?:a|an|the|another|new|short|quick|full)\s+){0,3}"
+                            r"hand-?over\b(?!\s+(?:page|tests?|code|features?|buttons?|commands?|text|steps?|functions?|tips?|skill)\b)", re.I)
+_NOT_NOW = re.compile(r"\b(?:don.?t|not|never|without|did|does|why|how)\b[^.!?\n]{0,40}$|"
+                      r"\b(?:test|testing|try|check|fix)\s+$", re.I)     # "why did you write a handover?", "test write a handover"
+
+
+def asks_to_write_handover(prompt: str) -> bool:
+    """The user asks for a handover of this chat now."""
+    said = prompt or ""
+    return any(not _MENTION.search(said[:m.start()]) and not _NOT_NOW.search(said[:m.start()])
+               for m in HANDOVER_WRITE.finditer(said))
+
+
 # ---- where things are kept ----
-def base() -> Path:
-    return Path(os.environ.get("SESSIONCOST_DIR") or Path.home() / ".sessioncost")
-
-
 def _norm(p) -> str:
     return os.path.normcase(os.path.normpath(str(p)))
 
@@ -83,10 +93,6 @@ def fixes_file(project) -> Path:
 
 def live_file(project) -> Path:
     return base() / "fixes" / "live" / f"{project_key(project)}.json"
-
-
-def chat_file(chat) -> Path:
-    return base() / "fixes" / "chats" / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', str(chat or 'unknown'))[:80]}.json"
 
 
 def backups_dir(project) -> Path:
@@ -123,42 +129,10 @@ def find_handover(project) -> Path | None:
     return None
 
 
-def start_folder(chat: str, cwd: str) -> str:
-    """The folder a chat started in. It stays the chat's project when the agent changes folder later (cd backend),
-    so its fixes and its to-do list belong to that project, not to wherever the agent is now."""
-    if not chat or not cwd:
-        return cwd
-    st = _load(chat_file(chat), {})
-    if st.get("cwd"):
-        return str(st["cwd"])
-    st["cwd"] = cwd
-    _save(chat_file(chat), st)
-    return cwd
-
-
-def offered_file(project) -> Path:
-    return base() / "fixes" / "offered" / f"{project_key(project)}.json"
-
-
 def learned_file() -> Path:
     """Token waste the developer's own agent found that SessionCost's checks do not cover: one list per developer,
     across every project, growing with each handover. Kept in a shape a team could collect later."""
     return base() / "learned.json"
-
-
-def _load(p: Path, default):
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
-    return data if isinstance(data, type(default)) else default
-
-
-def _save(p: Path, data) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
 
 
 def _sha(b: bytes) -> str:
@@ -343,7 +317,7 @@ def learn(what: str, rule: str, project=None, agent: str = "") -> tuple[int, str
         return 2, (f"Not kept: what happened and the rule are one plain line each, {LEARN_MAX} characters at most, "
                    "with no links or code.")
     for text, _, keys in rules.RULES:
-        if _similar(rule, text) or any(rules._plain(k) in rules._plain(rule) for k in keys):
+        if _similar(rule, text) or any(rules._has(rules._plain(rule), k) for k in keys):
             return 0, f"Already known: SessionCost checks for this (\"{text}\"). Nothing added."
     data = _load(learned_file(), {})
     items = [x for x in data.get("items", []) if isinstance(x, dict)]
@@ -359,5 +333,6 @@ def learn(what: str, rule: str, project=None, agent: str = "") -> tuple[int, str
                   "rule": rule, "source": "agent", "agent": agent, "first": now, "last": now, "times": 1,
                   "projects": [where] if where else []})
     _save(learned_file(), {**data, "version": 1, "items": items})
-    return 0, (f"Kept: {what}. Its rule is offered from now on, in every project, when you say \"fix my token waste\" "
+    scope = "in this project (in every project once it is found in a second one)" if where else "in every project"
+    return 0, (f"Kept: {what}. Its rule is offered from now on, {scope}, when you say \"fix my token waste\" "
                "(or type `sessioncost fix`).")

@@ -123,10 +123,7 @@ def _load_chat(project: str | None, target: str | None, write_report: bool = Fal
             msg = (err_buf.getvalue() or out_buf.getvalue()).strip() or locate.none_found(ns.project)
             return None, None, msg
         if not path.is_file() and ns.target != "last":
-            path = cli.find_session(ns, chat="last")
-            if path is None:
-                msg = (err_buf.getvalue() or out_buf.getvalue()).strip() or locate.none_found(ns.project)
-                return None, None, msg
+            return None, None, f"No chat found for {ns.target!r}. Use 'last' for the newest chat, or an id from `sessioncost list`."
         try:
             a, report_path = cli.build(path, ns)
         except (readers.NotSupported, ValueError, OSError) as e:
@@ -153,18 +150,19 @@ def _opt_str(args: dict[str, Any], key: str) -> str | None:
 
 
 def _validate_path_arg(val: str | None, *, key: str, reject_secrets: bool = True) -> str | None:
-    """Lexically reject UNC/network paths, NUL bytes, and secret/credential paths before any disk probe."""
+    """Reject UNC/network paths, NUL bytes, and secret/credential paths by their words before any disk probe; then also a
+    path that leads to a secret through a link."""
     if val is None or val == "" or (key == "target" and val == "last"):
         return val
     if "\x00" in val:
         raise ValueError(f"{key!r} contains NUL byte")
-    if val.startswith(("\\\\", "//")):
+    if val[:2].replace("\\", "/") == "//":
         raise ValueError(f"{key!r} refuses UNC/network path")
     if reject_secrets:
         from .risk_patterns import _SECRET
-        norm = "/" + val.replace("\\", "/").lstrip("/")
-        if _SECRET.search(norm):
-            raise ValueError(f"{key!r} refuses secret or credential file path")
+        for look in (lambda: val, lambda: os.path.realpath(os.path.expanduser(val))):
+            if _SECRET.search("/" + look().replace("\\", "/").lstrip("/")):
+                raise ValueError(f"{key!r} refuses secret or credential file path")
     return val
 
 
@@ -357,6 +355,8 @@ def handle_request(msg: Any) -> dict[str, Any] | None:
 
 def serve_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
     """Run the newline-delimited JSON-RPC 2.0 MCP loop on stdin/stdout until EOF."""
+    for stream in (s for s, given in ((sys.stdin, stdin), (sys.stdout, stdout)) if given is None and hasattr(s, "reconfigure")):
+        stream.reconfigure(encoding="utf-8", errors="replace")      # MCP is UTF-8; Windows would use its own code page
     inp = sys.stdin if stdin is None else stdin
     out = sys.stdout if stdout is None else stdout
     while True:
@@ -388,7 +388,9 @@ def serve_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> in
 
 
 def mcp_config() -> dict[str, Any]:
-    """Ready-to-paste MCP server config using this exact Python executable."""
+    """Ready-to-paste MCP server config using this exact Python executable and this copy's own starter file: an agent starts
+    it in the open project, whose files must never be taken for ours."""
+    from .names import starter
     exe = Path(sys.executable)
     if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
         exe = exe.with_name("python.exe")
@@ -396,7 +398,7 @@ def mcp_config() -> dict[str, Any]:
         "mcpServers": {
             "sessioncost": {
                 "command": exe.as_posix(),
-                "args": ["-m", "sessioncost", "mcp"],
+                "args": [starter().as_posix(), "mcp"],
             }
         }
     }

@@ -1,5 +1,17 @@
 # What's new
 
+## 1.2.12
+
+- **Less waiting.** The guard adds less time to each step, most of all with the Claude Code plugin on Windows.
+- **Clearer questions.** When the guard asks, it says in plain words what it found. Several needless stops are gone.
+- **Better protection in all five agents** for your keys, your unsaved work and the guard's own settings.
+- **Handovers in any chat.** Say "write a handover", short chat or long, then "continue from handover" in a new one.
+- **Better numbers.** Prices for the newest Claude and GPT models, closer estimates for Copilot Chat in VS Code, and savings clearly
+  marked as estimates.
+- **Good to know.** Codex asks you once more to trust SessionCost's hooks. The first `totals`, `week` or `insights` after the update reads
+  all your chats again and can take a few minutes.
+- **Not yet tested by hand in this version:** Cursor, and Macs. If something looks wrong there, please open an issue.
+
 ## 1.2.11
 
 - New features and fixes.

@@ -59,15 +59,16 @@ class BasicFixes:
     name = "built-in"
 
     def find(self, session: Session, pricer) -> list[Fix]:
+        skills = unused_skills(session, pricer)
         return [f for f in (unused_tools(session, pricer), unused_builtins(session, pricer),
-                            unused_skills(session, pricer),
+                            skills,
                             repeated_reads(session, pricer), repeated_writes(session, pricer),
                             error_loop(session, pricer), helper_polling(session, pricer),
                             test_reruns(session, pricer),
                             confirm_turns(session, pricer),
                             long_chat(session, pricer),
                             cache_break(session, pricer), stale_context(session, pricer),
-                            big_results(session, pricer), startup_bloat(session, pricer),
+                            big_results(session, pricer), startup_bloat(session, pricer, skills is not None),
                             images(session, pricer), long_output(session, pricer),
                             helper_rereads(session, pricer), model_choice(session, pricer),
                             helper_model(session, pricer), skill_cost(session, pricer),

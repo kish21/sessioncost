@@ -3,7 +3,7 @@ so the guard knows a result came from those files. Split out of guard_checks.py 
 from __future__ import annotations
 
 import os
-import re
+from . import lazy_re as re
 
 SCRIPT = re.compile(r"\.(?:sh|bash|zsh|ps1|psm1|bat|cmd|py|js|mjs|rb|pl)$|(?:^|[\\/])(?:Makefile|Dockerfile|package\.json)$", re.I)
 
@@ -40,9 +40,15 @@ def _cmd_read_paths(cmd: str) -> tuple[list[str], list[str]]:
     for seg in re.split(r"&&|\|\||;|\n", cmd):
         found = _pipeline_read_paths(seg)
         paths += found
-        if not _RANGED_CMD.search(re.sub(r"\bHEAD\b", "", seg)):
+        # cat a.json | jq .x shows a part; | sort or | jq . shows all of it again
+        cut = any(p.strip() and not _SHELL_READ.match(p.strip()) and not _SHOWS_ALL.match(p) for p in seg.split("|"))
+        if not cut and not _RANGED_CMD.search(re.sub(r"\bHEAD\b", "", seg)):
             unlimited += found
     return paths, unlimited
+
+
+_SHOWS_ALL = re.compile(r"^\s*(?:(?:cat|less|more|tee(?:\s+\S+)?|sort|nl|tac|Out-String|Out-Host|Sort-Object)\s*$|jq\s+['\"]?\.['\"]?\s*$|"
+                        r"python[\d.]*\s+-m\s+json\.tool\b)", re.I)
 
 
 _HEAD_TAIL = re.compile(r"^\s*(?:head|tail)(?:\.exe)?\s+(.*)$", re.I)

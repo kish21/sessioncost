@@ -1,5 +1,5 @@
 """Antigravity conversations: ~/.gemini/antigravity/conversations/<conversation id>.db (older builds:
-~/.gemini/antigravity-ide), one SQLite file each.
+~/.gemini/antigravity-ide; the command-line version: ~/.gemini/antigravity-cli), one SQLite file each.
 
 What the file holds (checked on the 2026 builds; protobuf without a published schema, field numbers below):
 - `steps`, in order. Each row has a type, a status and a `metadata` blob: 1 = created (seconds, nanos), 8 = done,
@@ -40,11 +40,12 @@ REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 
 
 def antigravity_homes() -> list[Path]:
-    """Where conversations may be: $ANTIGRAVITY_HOME, else the current folder and the older one (both are read)."""
+    """Where conversations may be: $ANTIGRAVITY_HOME, else the current folder, the older one and the
+    command-line version's (all are read)."""
     base = os.environ.get("ANTIGRAVITY_HOME")
     if base:
         return [Path(base).expanduser()]
-    return [Path.home() / ".gemini" / "antigravity", Path.home() / ".gemini" / "antigravity-ide"]
+    return [Path.home() / ".gemini" / name for name in ("antigravity", "antigravity-ide", "antigravity-cli")]
 
 
 def antigravity_home() -> Path:
@@ -263,9 +264,9 @@ class _Thread:
                     self.children.append((m.group(1), str(args.get("Role") or ""), str(args.get("TypeName") or "")))
             size, digest = _content(rest, raw)
             img_n = 1 if name == "generate_image" else 0
-            raw_len = len(raw.encode("utf-8", "replace"))
+            asked = raw.encode("utf-8", "replace")
             # Cap decoded bytes to avoid decoding multi-MB protobuf blobs before text_flags slices [:SCAN].
-            scan_slice = rest[raw_len : raw_len + 1_600_000]
+            scan_slice = (rest.replace(asked, b"", 1) if asked else rest)[:1_600_000]      # the call's own words are no result
             self.order[-1].actions.append(Action(
                 id=_pb.text(call, 1), tool=name, kind=kind, label=label, target=target, args_chars=len(raw),
                 written_chars=written, result_chars=size, images=img_n, image_chars=6_000 * img_n,
@@ -327,6 +328,39 @@ def is_helper(con: sqlite3.Connection) -> bool:
         return con.execute("select 1 from steps where step_type = ? limit 1", (USER,)).fetchone() is None
     except sqlite3.Error:
         return False
+
+
+_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _started(parent: str, child: str) -> bool:
+    """`parent` started `child` with invoke_subagent: the result of such a step names it. An id that only stands in
+    the text of the chat (a page, a message) does not count."""
+    for home in antigravity_homes():
+        f = home / "conversations" / f"{parent}.db"
+        if not f.is_file():
+            continue
+        try:
+            con = connect(f)
+            try:
+                rows = con.execute("select metadata, step_payload from steps where instr(step_payload, ?)", (child.encode(),)).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        for meta, payload in rows:
+            call = _pb.get(meta, 4)
+            if not isinstance(call, bytes) or (_pb.text(call, 2) or _pb.text(call, 9)) != "invoke_subagent":
+                continue
+            m = CHILD_RE.search(_rest(payload).decode("utf-8", "replace"))
+            if m and m.group(1) == child:
+                return True
+    return False
+
+
+def same_family(a: str, b: str) -> bool:
+    """One of these two conversations started the other as its helper. False when that cannot be read."""
+    return bool(_ID.fullmatch(a) and _ID.fullmatch(b)) and (_started(a, b) or _started(b, a))
 
 
 class AntigravityReader:

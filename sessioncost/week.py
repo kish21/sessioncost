@@ -20,10 +20,12 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import fixer_store, locate, prices as pricemod, readers
-from .analyse import analyse
+from . import fixer_store, locate, prices as pricemod, week_compare
 from .summary_cache import SummaryCache
-from .totals import _as_dt, _key_matches, _money, _norm_path, _project_name, _tok, home, load_prices
+from .totals import (_as_dt, _key_matches, _money, _norm_path, _project_name, _tok, home, load_prices,
+                     no_such_project)
+from .week_compare import pct as share_text
+from .whole_write import write_whole
 
 WEEK_PAGE = "week.html"
 DEFAULT_DAYS = 7
@@ -40,7 +42,7 @@ WASTE_LABELS: dict[str, str] = {
     "confirm-turn": "Asking to confirm the next step",
     "long-chat": "Carrying on a long chat instead of starting fresh",
     "unused-tools": "Unused connected tools (MCP servers / connectors)",
-    "unused-builtins": "Unused built-in tools",
+    "unused-builtin": "Unused built-in tools",
     "unused-skills": "Unused skills loaded at start-up",
     "helper-polling": "Checking on a helper instead of waiting",
     "helper-rereads": "Helpers re-reading files the main agent already read",
@@ -67,7 +69,7 @@ WASTE_FIXES: dict[str, str] = {
     "model-choice": "Use a faster/cheaper default model for routine steps, and switch to a top-tier model at the start of complex design or debugging chats.",
     "helper-model": "Use a smaller, cheaper model for helper/subagent tasks that only search or summarize.",
     "unused-tools": "Disable unused MCP servers or connectors in this project so their tool schemas are not sent on every call (or run `sessioncost fix`).",
-    "unused-builtins": "Disable unused built-in tools in project settings (or run `sessioncost fix`).",
+    "unused-builtin": "Disable unused built-in tools in project settings (or run `sessioncost fix`).",
     "unused-skills": "Remove or scope unused skills so their instructions are not loaded at start-up.",
     "cache-break": "Avoid switching models or editing top-level instructions mid-chat, and keep turns within the prompt cache TTL.",
     "startup-bloat": "Trim always-on instruction files (CLAUDE.md / AGENTS.md / rules) to concise, high-signal rules.",
@@ -221,6 +223,7 @@ def _finalize_bucket(b: dict) -> dict:
         "waste_tokens": int(b["waste_tokens"]),
         "waste_usd": waste_usd,
         "waste_share_pct": waste_share,
+        "waste_token_pct": week_compare.share(b["waste_tokens"], b["sent"]),
         "waste_usd_per_chat": round(waste_usd / chats, 6) if chats else 0.0,
         "waste_tokens_per_chat": round(b["waste_tokens"] / chats) if chats else 0,
         "by_project": by_project,
@@ -248,24 +251,17 @@ def collect(sessions: list[tuple[datetime, object]] | None = None, prices: dict 
     prefilter_cutoff = prev_start - timedelta(days=2)
     cache = SummaryCache(P) if pre_analysed is None else None
 
-    items = (
-        [(stamp, path, s, a) for stamp, path, s, a in pre_analysed]
-        if pre_analysed is not None
-        else [(stamp, path, None, None) for stamp, path in found]
-    )
-    for stamp, path, s, a in items:
-        # Fast pre-filter on file mtime / session stamp so ancient logs don't need full analysis
-        stamp_dt = _as_dt(stamp)
-        if stamp_dt is not None and stamp_dt.astimezone().date() < prefilter_cutoff:
-            continue
-        if a is None:
-            try:
-                assert cache is not None
-                a = cache.get_or_analyse(path, P, mode="full", engines=engines)
-            except Exception:
-                skipped += 1
-                continue
+    def recent(stamp) -> bool:                 # by file time / session stamp, so ancient logs don't need full analysis
+        when = _as_dt(stamp)
+        return when is None or when.astimezone().date() >= prefilter_cutoff
 
+    if cache is None:
+        items = [x for x in pre_analysed or [] if recent(x[0])]
+    else:
+        read, skipped = cache.read_all([x for x in found if recent(x[0])], P, mode="full", engines=engines)
+        items = [(stamp, path, None, a) for stamp, path, a in read]
+    for stamp, path, s, a in items:
+        stamp_dt = _as_dt(stamp)
         meta = a["meta"]
         tot = a["totals"]
         when_dt = _as_dt(meta.get("ended")) or _as_dt(meta.get("started")) or stamp_dt
@@ -394,14 +390,8 @@ def collect(sessions: list[tuple[datetime, object]] | None = None, prices: dict 
         cur_tok = int(w["saving_tokens"])
         delta_usd = round(cur_usd - prev_usd, 6)
         delta_pct = _pct_change(cur_usd, prev_usd) if prev_usd > 0 else _pct_change(cur_tok, prev_tok)
-        if prev_chats == 0:
-            trend_status = "new"
-        elif delta_usd < -0.005 or (abs(delta_usd) <= 0.005 and cur_tok < prev_tok):
-            trend_status = "down"
-        elif delta_usd > 0.005 or (abs(delta_usd) <= 0.005 and cur_tok > prev_tok):
-            trend_status = "up"
-        else:
-            trend_status = "same"
+        rate, prev_rate, rate_of = week_compare.rates(w, pw, this_b, prev_b)
+        trend_status = week_compare.direction(rate, prev_rate) if prev_chats else "new"
 
         rif = rules_in_files.get(fid)
         app = applied_fixes.get(fid) or []
@@ -418,14 +408,17 @@ def collect(sessions: list[tuple[datetime, object]] | None = None, prices: dict 
             "delta_usd": delta_usd,
             "delta_pct": delta_pct,
             "trend": trend_status,
+            "rate": round(rate, 2),
+            "prev_rate": round(prev_rate, 2),
+            "rate_of": rate_of,
             "fix": _fix_text_for(fid, w["how"]),
             "how": w["how"],
             "paste": w["paste"],
-            "can_auto_fix": fid in fixer_store.RULE_OF or fid in ("unused-tools", "unused-builtins", "long-chat"),
+            "can_auto_fix": fid in fixer_store.RULE_OF or fid in ("unused-tools", "unused-builtin", "long-chat"),
             "rule_in_files": sorted(rif["files"]) if rif else [],
             "applied_count": len(app),
         })
-    all_wastes.sort(key=lambda r: (-r["saving_usd"], -r["saving_tokens"], r["id"]))
+    all_wastes.sort(key=lambda r: (-r["saving_tokens"], -r["saving_usd"], r["id"]))     # tokens first (owner)
     top_wastes = all_wastes[:TOP_N]
 
     # Evaluate whether pasted rules and applied fixes helped (compare this week vs last week)
@@ -458,22 +451,7 @@ def collect(sessions: list[tuple[datetime, object]] | None = None, prices: dict 
         if rif:
             sources.append("rule in " + ", ".join(sorted(rif["files"])[:2]))
 
-        if prev_chats > 0 and cur_chats == 0:
-            status = "helped"
-            note = f"Gone this week (was {_money(prev_usd)} across {prev_chats} chat{'s' if prev_chats != 1 else ''} last week)."
-        elif prev_chats > 0 and (cur_usd < prev_usd - 0.005 or (abs(cur_usd - prev_usd) <= 0.005 and cur_tok < prev_tok)):
-            status = "helped"
-            pct_str = f"{abs(delta_pct):.0f}%" if delta_pct is not None else "down"
-            note = f"Down {pct_str} ({_money(prev_usd)} -> {_money(cur_usd)})."
-        elif cur_chats == 0 and prev_chats == 0:
-            status = "holding"
-            note = "No waste of this kind this week."
-        elif prev_chats == 0 and cur_chats > 0:
-            status = "still_happening"
-            note = f"Still fired in {cur_chats} chat{'s' if cur_chats != 1 else ''} ({_money(cur_usd)}) even with the rule in place."
-        else:
-            status = "still_happening"
-            note = f"Did not drop ({_money(prev_usd)} -> {_money(cur_usd)}) despite the rule being in place."
+        status, note = week_compare.impact(cur_w, prev_w, this_b, prev_b)
 
         fixes_impact.append({
             "id": fid,
@@ -515,40 +493,7 @@ def collect(sessions: list[tuple[datetime, object]] | None = None, prices: dict 
     waste_tok_delta_pct = _pct_change(this_summary["waste_tokens"], prev_summary["waste_tokens"])
     share_delta_pp = round(this_summary["waste_share_pct"] - prev_summary["waste_share_pct"], 1)
 
-    if this_summary["chats"] == 0 and prev_summary["chats"] == 0:
-        verdict_tone = "neutral"
-        verdict = "No chats recorded in the last two weeks."
-    elif this_summary["chats"] == 0:
-        verdict_tone = "neutral"
-        verdict = f"No chats recorded this week (last week: {prev_summary['chats']} chats, {_money(prev_summary['usd'])})."
-    elif prev_summary["chats"] == 0:
-        verdict_tone = "neutral"
-        verdict = (
-            f"First week with recorded chats ({this_summary['chats']} chat{'s' if this_summary['chats'] != 1 else ''}, "
-            f"{_money(this_summary['waste_usd'])} measured waste). Check back next week to see the trend."
-        )
-    elif this_summary["waste_usd"] == 0 and prev_summary["waste_usd"] == 0:
-        verdict_tone = "ok"
-        verdict = "Clean week: no built-in waste checks fired this week or last week."
-    elif waste_delta < -0.005 or (abs(waste_delta) <= 0.005 and waste_tok_delta < 0):
-        verdict_tone = "ok"
-        pct = f" ({abs(waste_delta_pct):.0f}% less)" if waste_delta_pct is not None else ""
-        verdict = (
-            f"Waste dropped from {_money(prev_summary['waste_usd'])} to {_money(this_summary['waste_usd'])}{pct} "
-            f"compared with last week ({prev_summary['waste_share_pct']:.0f}% -> {this_summary['waste_share_pct']:.0f}% of spend)."
-        )
-    elif waste_delta > 0.005 or (abs(waste_delta) <= 0.005 and waste_tok_delta > 0):
-        verdict_tone = "warn"
-        pct = f" (+{waste_delta_pct:.0f}%)" if waste_delta_pct is not None else ""
-        verdict = (
-            f"Waste rose from {_money(prev_summary['waste_usd'])} to {_money(this_summary['waste_usd'])}{pct} "
-            f"compared with last week ({prev_summary['waste_share_pct']:.0f}% -> {this_summary['waste_share_pct']:.0f}% of spend)."
-        )
-    else:
-        verdict_tone = "neutral"
-        verdict = (
-            f"Waste stayed about the same ({_money(this_summary['waste_usd'])} vs {_money(prev_summary['waste_usd'])} last week)."
-        )
+    verdict_tone, verdict = week_compare.verdict(this_summary, prev_summary, _tok)
 
     price_own = list(P.get("own") or [])
     price_note = (f"custom/organisation prices ({', '.join(price_own)})" if price_own
@@ -620,6 +565,12 @@ def _fmt_delta_usd(delta: float, pct: float | None) -> str:
     return base
 
 
+def impact_size(r: dict, when: str) -> str:
+    """A week's waste of one kind ("prev" or "this"): in tokens, or in money for a waste that costs money only."""
+    in_tokens = r["prev_tokens"] or r["this_tokens"]
+    return f"{_tok(r[f'{when}_tokens'])} tokens" if in_tokens else _money(r[f"{when}_usd"])
+
+
 def render_text(data: dict, html_path: Path | None = None) -> str:
     tw = data["this_week"]
     lw = data["last_week"]
@@ -628,14 +579,16 @@ def render_text(data: dict, html_path: Path | None = None) -> str:
 
     lines = [
         f"SessionCost weekly summary ({tw['label']})",
-        f"This week: {_money(tw['usd'])} across {tw['chats']} chat{'s' if tw['chats'] != 1 else ''} "
+        f"This week: {_tok(tw['sent'])} tokens sent across {tw['chats']} chat{'s' if tw['chats'] != 1 else ''} "
         f"in {tw['projects']} project{'s' if tw['projects'] != 1 else ''} · "
-        f"measured waste: {_money(tw['waste_usd'])} ({_tok(tw['waste_tokens'])} tokens, {tw['waste_share_pct']:.0f}% of spend)",
+        f"measured waste: {_tok(tw['waste_tokens'])} tokens ({share_text(tw['waste_token_pct'])}) · "
+        f"about {_money(tw['usd'])}, {_money(tw['waste_usd'])} of it waste",
     ]
     if lw["chats"] > 0:
         lines.append(
-            f"Last week ({lw['label']}): {_money(lw['usd'])} across {lw['chats']} chat{'s' if lw['chats'] != 1 else ''} · "
-            f"waste: {_money(lw['waste_usd'])} ({_tok(lw['waste_tokens'])} tokens, {lw['waste_share_pct']:.0f}% of spend)"
+            f"Last week ({lw['label']}): {_tok(lw['sent'])} tokens sent across {lw['chats']} "
+            f"chat{'s' if lw['chats'] != 1 else ''} · waste: {_tok(lw['waste_tokens'])} tokens "
+            f"({share_text(lw['waste_token_pct'])}) · about {_money(lw['usd'])}, {_money(lw['waste_usd'])} of it waste"
         )
     lines.append(f"Trend: {cmp['verdict']}")
 
@@ -644,16 +597,14 @@ def render_text(data: dict, html_path: Path | None = None) -> str:
         for idx, w in enumerate(data["top_wastes"], 1):
             if w["trend"] == "new":
                 chg = "new this week"
-            elif w["trend"] == "down":
-                chg = f"down vs last week ({_money(w['prev_usd'])} -> {_money(w['saving_usd'])})"
-            elif w["trend"] == "up":
-                chg = f"up vs last week ({_money(w['prev_usd'])} -> {_money(w['saving_usd'])})"
             else:
-                chg = f"same as last week ({_money(w['prev_usd'])})"
+                word = {"down": "down", "up": "up"}.get(w["trend"], "about the same")
+                chg = f"{word}: {share_text(w['rate'])} of {w['rate_of']}, {share_text(w['prev_rate'])} last week"
             projs = ", ".join(w["projects"][:3]) + ("…" if len(w["projects"]) > 3 else "")
-            tok_part = f"{_tok(w['saving_tokens'])} tokens, " if w["saving_tokens"] > 0 else ""
+            size = f"{_tok(w['saving_tokens'])} tokens" if w["saving_tokens"] > 0 else _money(w["saving_usd"])
+            cost = f"{_money(w['saving_usd'])}, " if w["saving_tokens"] > 0 else ""
             lines.append(
-                f"  {idx}. {w['title']} — {_money(w['saving_usd'])} ({tok_part}"
+                f"  {idx}. {w['title']} — {size} ({cost}"
                 f"{w['chats']} chat{'s' if w['chats'] != 1 else ''}, {projs}) · {chg}"
             )
             lines.append(f"     Fix: {w['fix']}")
@@ -684,8 +635,7 @@ def render_trend_html(data: dict) -> str:
     tw = data["this_week"]
     lw = data["last_week"]
     cmp = data["comparison"]
-    peak_usd = max(tw["usd"], lw["usd"], 0.01)
-    peak_waste = max(tw["waste_usd"], lw["waste_usd"], 0.01)
+    peak = max(tw["sent"], lw["sent"], 1)          # one scale for both bars: the waste is a part of what was sent
 
     def row(label: str, last_val: str, this_val: str, delta: str = "", cls: str = "") -> str:
         return (
@@ -693,37 +643,31 @@ def render_trend_html(data: dict) -> str:
             f'<td class="n num">{_e(this_val)}</td><td class="n num {cls}">{_e(delta)}</td></tr>'
         )
 
-    waste_cls = "ok" if cmp["waste_usd_delta"] < -0.005 else "warn" if cmp["waste_usd_delta"] > 0.005 else ""
+    waste_cls = cmp["verdict_tone"].replace("neutral", "")
     usd_delta_s = _fmt_delta_usd(cmp["usd_delta"], cmp["usd_delta_pct"]) if lw["chats"] else "—"
     waste_delta_s = _fmt_delta_usd(cmp["waste_usd_delta"], cmp["waste_usd_delta_pct"]) if lw["chats"] else "—"
-    share_delta_s = (
-        f"{'+' if cmp['waste_share_delta_pp'] > 0 else ''}{cmp['waste_share_delta_pp']:.1f} pp"
-        if lw["chats"] else "—"
-    )
+    points = tw["waste_token_pct"] - lw["waste_token_pct"]
+    share_delta_s = f"{points:+.1f} points" if lw["chats"] else "—"
     chats_delta = cmp["chats_delta"]
     chats_delta_s = f"{'+' if chats_delta > 0 else ''}{chats_delta}" if lw["chats"] else "—"
 
     rows = "".join([
-        row("Total spend", _money(lw["usd"]), _money(tw["usd"]), usd_delta_s),
-        row("Measured waste", _money(lw["waste_usd"]), _money(tw["waste_usd"]), waste_delta_s, waste_cls),
-        row("Waste % of spend", f"{lw['waste_share_pct']:.1f}%", f"{tw['waste_share_pct']:.1f}%", share_delta_s, waste_cls),
-        row("Waste per chat", _money(lw["waste_usd_per_chat"]), _money(tw["waste_usd_per_chat"]), ""),
-        row("Chats", str(lw["chats"]), str(tw["chats"]), chats_delta_s),
         row("Tokens sent", _tok(lw["sent"]), _tok(tw["sent"]), ""),
+        row("Tokens wasted", _tok(lw["waste_tokens"]), _tok(tw["waste_tokens"]), ""),
+        row("Waste, share of tokens sent", f"{lw['waste_token_pct']:.1f}%", f"{tw['waste_token_pct']:.1f}%", share_delta_s, waste_cls),
+        row("Tokens wasted per chat", _tok(lw["waste_tokens_per_chat"]), _tok(tw["waste_tokens_per_chat"]), ""),
+        row("Chats", str(lw["chats"]), str(tw["chats"]), chats_delta_s),
+        row("Cost (estimate)", _money(lw["usd"]), _money(tw["usd"]), usd_delta_s),
+        row("Cost of the waste", _money(lw["waste_usd"]), _money(tw["waste_usd"]), waste_delta_s),
     ])
 
-    bars = (
-        '<div class="tbars">'
-        f'<div class="tbar"><span>Last week ({_e(lw["label"])})</span>'
-        f'<div class="track"><i class="spend" style="width:{100 * lw["usd"] / peak_usd:.1f}%"></i>'
-        f'<i class="waste" style="width:{100 * lw["waste_usd"] / peak_waste:.1f}%"></i></div>'
-        f'<b class="num">{_e(_money(lw["usd"]))} total · {_e(_money(lw["waste_usd"]))} waste</b></div>'
-        f'<div class="tbar"><span>This week ({_e(tw["label"])})</span>'
-        f'<div class="track"><i class="spend" style="width:{100 * tw["usd"] / peak_usd:.1f}%"></i>'
-        f'<i class="waste" style="width:{100 * tw["waste_usd"] / peak_waste:.1f}%"></i></div>'
-        f'<b class="num">{_e(_money(tw["usd"]))} total · {_e(_money(tw["waste_usd"]))} waste</b></div>'
-        '</div>'
-    )
+    def bar(name: str, w: dict) -> str:
+        return (f'<div class="tbar"><span>{name} ({_e(w["label"])})</span>'
+                f'<div class="track"><i class="spend" style="width:{100 * w["sent"] / peak:.1f}%"></i>'
+                f'<i class="waste" style="width:{100 * min(w["waste_tokens"], w["sent"]) / peak:.1f}%"></i></div>'
+                f'<b class="num">{_e(_tok(w["sent"]))} sent · {_e(_tok(w["waste_tokens"]))} waste</b></div>')
+
+    bars = f'<div class="tbars">{bar("Last week", lw)}{bar("This week", tw)}</div>'
 
     return (
         f'<section id="trend"><h2>This week vs last week</h2>'
@@ -743,7 +687,7 @@ def render_html(data: dict) -> str:
     meta = data["meta"]
 
     tile = lambda n, label, cls="": f'<div class="tile {cls}"><b class="num">{_e(n)}</b><span>{_e(label)}</span></div>'
-    waste_cls = "ok" if cmp["waste_usd_delta"] < -0.005 else "warn" if cmp["waste_usd_delta"] > 0.005 else ""
+    waste_cls = cmp["verdict_tone"].replace("neutral", "")
     helped_n = sum(1 for r in data["fixes_impact"] if r["status"] == "helped")
 
     waste_cards = []
@@ -752,23 +696,23 @@ def render_html(data: dict) -> str:
         if w["trend"] == "new":
             badge_txt = "New this week"
         elif w["trend"] == "down":
-            badge_txt = f"Down from {_money(w['prev_usd'])}"
+            badge_txt = f"Down: {share_text(w['rate'])} of {w['rate_of']}, was {share_text(w['prev_rate'])}"
         elif w["trend"] == "up":
-            badge_txt = f"Up from {_money(w['prev_usd'])}"
+            badge_txt = f"Up: {share_text(w['rate'])} of {w['rate_of']}, was {share_text(w['prev_rate'])}"
         else:
-            badge_txt = "Unchanged"
+            badge_txt = "About the same"
         projs = ", ".join(w["projects"][:4]) + ("…" if len(w["projects"]) > 4 else "")
         rule_note = (
             f'<div class="muted">Rule already in: {_e(", ".join(w["rule_in_files"]))}</div>'
             if w["rule_in_files"] else ""
         )
-        tok_html = f'<span class="num">{_e(_tok(w["saving_tokens"]))} tokens</span> · ' if w["saving_tokens"] > 0 else ""
+        tok_html = f'<b class="num">{_e(_tok(w["saving_tokens"]))} tokens</b> · ' if w["saving_tokens"] > 0 else ""
         waste_cards.append(
             f'<div class="card"><div class="card-head">'
             f'<h3>#{idx} {_e(w["title"])}</h3>'
             f'<span class="pill {badge_cls}">{_e(badge_txt)}</span></div>'
-            f'<div class="meta-line"><b class="num">{_e(_money(w["saving_usd"]))}</b> · '
-            f'{tok_html}'
+            f'<div class="meta-line">{tok_html}'
+            f'<span class="num">{_e(_money(w["saving_usd"]))}</span> · '
             f'{w["chats"]} chat{"s" if w["chats"] != 1 else ""} · {_e(projs)}</div>'
             f'<div class="fix-box"><b>Fix:</b> <code>{_e(w["fix"])}</code></div>'
             f'{rule_note}</div>'
@@ -781,8 +725,8 @@ def render_html(data: dict) -> str:
     if data["fixes_impact"]:
         impact_rows = "".join(
             f'<tr><td>{_e(r["title"])}<div class="muted">{_e(r["source"])}</div></td>'
-            f'<td class="n num">{_e(_money(r["prev_usd"]))}</td>'
-            f'<td class="n num">{_e(_money(r["this_usd"]))}</td>'
+            f'<td class="n num">{_e(impact_size(r, "prev"))}</td>'
+            f'<td class="n num">{_e(impact_size(r, "this"))}</td>'
             f'<td><span class="pill {"ok" if r["status"] in ("helped", "holding") else "warn"}">'
             f'{"Working" if r["status"] == "helped" else "Holding" if r["status"] == "holding" else "Still happening"}'
             f'</span> {_e(r["note"])}</td></tr>'
@@ -847,7 +791,7 @@ th{{color:var(--ink-2);font-weight:600;font-size:12.5px;white-space:nowrap}}td.n
 <h1>SessionCost weekly summary</h1>
 <p>All coding-agent chats on this computer for <b>{_e(tw["label"])}</b>, compared with <b>{_e(lw["label"])}</b>.
 Built locally from your logs; nothing was sent anywhere.</p>
-<div class="tiles">{tile(_money(tw["usd"]), "spent this week")}{tile(_money(tw["waste_usd"]), f"measured waste ({tw['waste_share_pct']:.0f}% of spend)", waste_cls)}{tile(tw["chats"], f"chats in {tw['projects']} projects")}{tile(helped_n, "rules/fixes helping", "ok" if helped_n else "")}</div>
+<div class="tiles">{tile(_tok(tw["sent"]), "tokens sent this week")}{tile(_tok(tw["waste_tokens"]), f"tokens wasted ({share_text(tw['waste_token_pct'])} of what was sent)", waste_cls)}{tile(_money(tw["usd"]), f"cost (estimate), {_money(tw['waste_usd'])} of it waste")}{tile(tw["chats"], f"chats in {tw['projects']} projects")}{tile(helped_n, "rules/fixes helping", "ok" if helped_n else "")}</div>
 <p class="muted">Prices: {_e(meta["prices_source"])}.{f" {_e(meta['prices_stale'])}" if meta["prices_stale"] else ""}
 Run <code>sessioncost fix</code> in a project to apply the top fixes automatically.</p>
 <h2>Top {TOP_N} wastes this week</h2>
@@ -882,14 +826,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = ap.parse_args(list(argv or []))
     except SystemExit as e:
-        return int(e.code or 2)
+        return int(e.code or 0)
 
     try:
         P = load_prices(args.prices)
         data = collect(prices=P, project=args.project, days=args.days, end=args.end, week_spec=args.week_spec)
+    except OverflowError:
+        print("sessioncost week: --days is too large", file=sys.stderr)
+        return 2
     except ValueError as e:
         print(f"sessioncost week: {e}", file=sys.stderr)
         return 2
+    if not data["this_week"]["chats"] and not data["last_week"]["chats"] and \
+            (msg := no_such_project(args.project, " in these two weeks")):
+        print(f"sessioncost week: {msg}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps(data, indent=1, ensure_ascii=False))
@@ -899,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.html is not None:
         html_out = (home() / "reports" / WEEK_PAGE) if args.html == "default" else Path(args.html).expanduser()
         html_out.parent.mkdir(parents=True, exist_ok=True)
-        html_out.write_text(render_html(data), encoding="utf-8", errors="replace")
+        write_whole(html_out, render_html(data), errors="replace")
         print(f"SessionCost weekly summary report: {html_out.as_posix()}")
         if args.open:
             from .opener import open_report
@@ -910,7 +861,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             html_out = home() / "reports" / WEEK_PAGE
             html_out.parent.mkdir(parents=True, exist_ok=True)
-            html_out.write_text(render_html(data), encoding="utf-8", errors="replace")
+            write_whole(html_out, render_html(data), errors="replace")
         except OSError:
             html_out = None
 

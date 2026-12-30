@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sessioncost"
-version = "1.2.11"
+version = "1.2.12"
 description = "See how many tokens each turn of your coding-agent chat sends, why, and what to cut. Cost goes down with it."
 readme = "README.md"
 license = "MIT"
@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
 authors = [{ name = "kish21" }]
-keywords = ["claude-code", "codex", "cursor", "antigravity", "tokens", "cost"]
+keywords = ["claude-code", "codex", "cursor", "antigravity", "copilot", "github-copilot", "tokens", "cost"]
 classifiers = ["Programming Language :: Python :: 3", "Environment :: Console"]
 
 [project.urls]
@@ -20,6 +20,9 @@ Homepage = "https://github.com/kish21/sessioncost"
 
 [project.scripts]
 sessioncost = "sessioncost.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]     # the Hub (enterprise/) has its own tests and packages
 
 [tool.setuptools]
 packages = ["sessioncost", "sessioncost.fixes", "sessioncost.readers", "sessioncost.skill"]

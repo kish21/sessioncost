@@ -1,18 +1,24 @@
 """Readers: one per coding agent, each turning that agent's log into a `Session` (see model.py).
 
 To add an agent: write a module with a class that has `name`,
-`can_read(path) -> bool` and `read(path) -> Session`, and add it to READERS. Nothing else changes.
+`can_read(path) -> bool` and `read(path) -> Session`, and add it to `_readers`. Nothing else changes.
+
+The agents' readers load only when a log is read: the guard hooks import one small piece (`readers.claude`,
+`readers.copilot`) on every tool step, and loading all five readers there cost ~0.05 s per step.
 """
 from __future__ import annotations
 
+import importlib
 import re
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
-from .. import risks
-from ..model import Session
-from . import antigravity, claude, codex, copilot, cursor, vscode_chat
 from ._util import clean_cmd
+
+if TYPE_CHECKING:
+    from ..model import Session
+
+_AGENTS = ("antigravity", "claude", "codex", "copilot", "cursor", "vscode_chat")
 
 
 class Reader(Protocol):
@@ -23,8 +29,23 @@ class Reader(Protocol):
     def read(self, path: Path) -> Session: ...
 
 
-READERS: list[Reader] = [copilot.CopilotReader(), vscode_chat.VSCodeChatReader(), claude.ClaudeCodeReader(),
-                         codex.CodexReader(), antigravity.AntigravityReader()]
+_READERS: list[Reader] = []
+
+
+def _readers() -> list[Reader]:
+    if not _READERS:
+        from . import antigravity, claude, codex, copilot, vscode_chat
+        _READERS.extend([copilot.CopilotReader(), vscode_chat.VSCodeChatReader(), claude.ClaudeCodeReader(),
+                         codex.CodexReader(), antigravity.AntigravityReader()])
+    return _READERS
+
+
+def __getattr__(name: str):
+    if name == "READERS":
+        return _readers()
+    if name in _AGENTS:
+        return importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class NotSupported(Exception):
@@ -75,6 +96,7 @@ def _command_labels(s: Session) -> None:
 
 
 def read(path) -> Session:
+    from .. import risks
     s = _read(path)
     _command_reads(s)
     _command_labels(s)
@@ -84,12 +106,20 @@ def read(path) -> Session:
 
 
 def _read(path) -> Session:
+    try:
+        return _read_log(path)
+    except (AttributeError, TypeError, LookupError, OverflowError) as e:     # a damaged log, or a form not seen before: said,
+        raise ValueError(f"its log is not in a form this version can read ({type(e).__name__}: {e})") from e    # not a crash
+
+
+def _read_log(path) -> Session:
+    from . import cursor
     if isinstance(path, cursor.CursorChat):     # Cursor keeps every chat in one database
         return cursor.CursorReader().read(path)
     p = Path(path).expanduser()
     if not p.is_file():
         raise NotSupported(f"no such file: {p}")
-    for r in READERS:
+    for r in _readers():
         if r.can_read(p):
             return r.read(p)
     raise NotSupported(f"{p.name}: not a session log this version can read (Claude Code and Codex .jsonl, "

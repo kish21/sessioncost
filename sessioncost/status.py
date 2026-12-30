@@ -4,6 +4,7 @@ are, and whether the prompt cache is still warm. Plain words; no vendor tool is 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 HEAD = "What SessionCost is doing:"
 CACHE_MIN = {"5m": 5, "1h": 60}          # how long Claude keeps a cache write (reset on each use)
@@ -37,7 +38,17 @@ def guard_line(g: dict | None = None, in_chat: bool = True) -> str:
             f"{g.get('asked', 0)} asked you{broken}")
 
 
-def tips_line(chat: str = "") -> str:
+def hooks_missing(agent: str) -> bool:
+    """Tips are said through the agent's hooks. A Codex or Cursor plugin alone brings none (owner, 2026-12-20: Codex
+    users saw no tips and nothing said why)."""
+    from .cli_setup import _has_hooks, claude_plugin_installed
+    name = agent.split("-")[0]
+    if name not in ("claude", "codex", "cursor", "antigravity", "copilot"):
+        return False
+    return not _has_hooks(name) and not (name == "claude" and claude_plugin_installed(Path.home()))
+
+
+def tips_line(chat: str = "", agent: str = "", label: str = "") -> str:
     from .fixer_store import _load, auto_on, chat_file
     if not auto_on():
         return 'Token tips: off. Say "turn token tips on" (or type `sessioncost fix auto on`)'
@@ -46,10 +57,16 @@ def tips_line(chat: str = "") -> str:
     last = _load(chat_file(chat), {}).get("last_tip") or {}
     text = str(last.get("line") or "").replace("💡 SessionCost: ", "").strip()
     if not text:
+        if agent and hooks_missing(agent):
+            return (f"Token tips: not set up in {label or agent} yet, so none can show. Say \"turn token tips on\" "
+                    "to set them up")
         return "Token tips: on; none in this chat yet"
     text = text if len(text) <= 110 else text[:109] + "…"
-    when = datetime.fromtimestamp(float(last.get("at") or 0)).strftime("%H:%M")
-    return f"Token tips: on; last tip in this chat ({when}): {text}"
+    try:
+        when = " (" + datetime.fromtimestamp(float(last["at"])).strftime("%H:%M") + ")"
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):         # no time kept with it, or a damaged one
+        when = ""
+    return f"Token tips: on; last tip in this chat{when}: {text}"
 
 
 def numbers_line(a: dict) -> str:
@@ -101,8 +118,9 @@ def cache_line(a: dict, now: datetime | None = None) -> str:
 
 def block(a: dict, cwd: str = "") -> str:
     from .guard_compat import compat_warnings
-    chat = str((a.get("meta") or {}).get("session_id") or "")
-    lines = [guard_line(a.get("guard")), tips_line(chat), numbers_line(a), cache_line(a)]
+    meta = a.get("meta") or {}
+    tips = tips_line(str(meta.get("session_id") or ""), str(meta.get("agent") or ""), str(meta.get("agent_label") or ""))
+    lines = [guard_line(a.get("guard")), tips, numbers_line(a), cache_line(a)]
     for warn in compat_warnings():
         lines.append(f"Warning: {warn}")
     return "\n".join([HEAD, *("  " + x for x in lines)])

@@ -2,7 +2,7 @@
 (remote_access, blocked) and servers on every network address (open_server, asked)."""
 from __future__ import annotations
 
-import re
+from . import lazy_re as re
 
 # opens this computer to others: a public tunnel or a reverse shell (blocked). ssh -R only among ssh's own options,
 # before the host (ssh host ls -r is a remote command; ssh-keygen -R removes a known host). autossh and PuTTY's

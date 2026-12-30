@@ -28,6 +28,7 @@ from pathlib import Path
 from . import locate, prices as pricemod, readers
 from .analyse import analyse
 from .summary_cache import SummaryCache
+from .whole_write import write_whole
 
 AUTO = "auto"
 NO_PROJECT = "(no project)"
@@ -325,20 +326,14 @@ def collect(sessions: list[tuple[datetime, object]] | None = None, prices: dict 
     found = sessions if sessions is not None else locate.all_sessions()
 
     chats: list[dict] = []
-    skipped = 0
     model_agg: dict[str, dict] = {}
     project_agg: dict[str, dict] = {}
     agent_agg: dict[str, dict] = {}
     week_agg: dict[str, dict] = {}
     cache = SummaryCache(P)
+    read, skipped = cache.read_all(found, P, mode="totals")
 
-    for stamp, path in found:
-        try:
-            a = cache.get_or_analyse(path, P, mode="totals")
-        except Exception:
-            skipped += 1
-            continue
-
+    for stamp, path, a in read:
         meta = a["meta"]
         tot = a["totals"]
         when_dt = _as_dt(meta.get("ended")) or _as_dt(meta.get("started")) or _as_dt(stamp)
@@ -584,9 +579,17 @@ def _money(x: float | None) -> str:
 
 def _tok(n: float) -> str:
     n = float(n or 0)
+    if n >= 999_500_000:
+        return f"{n / 1e9:.1f}B"
     if n >= 999_500:
         return f"{n / 1e6:.1f}M"
     return f"{n / 1e3:.0f}k" if n >= 1000 else f"{n:.0f}"
+
+
+def no_such_project(project: str | None, window: str = "") -> str:
+    """What to say when a project filter matched no chat ('' without a filter): a typo must not look like a quiet week."""
+    return "" if not project else (f"no chats found for project {project!r}{window}. Check the name (`sessioncost totals` lists "
+                                   "your projects). No page was changed.")
 
 
 def _csv_safe(v) -> str:
@@ -775,7 +778,7 @@ th{{color:var(--ink-2);font-weight:600;font-size:12.5px;white-space:nowrap}}td.n
 <h1>SessionCost totals</h1>
 <p>Totals across every coding-agent chat found on this computer, grouped by project, team, agent, model and week.
 Read strictly from local logs; nothing here was sent anywhere.</p>
-<div class="tiles">{tile(_money(s["usd"]), "total cost")}{tile(_money(s["month_usd"]), f"this month ({s['month']})")}{tile(s["chats"], "chats")}{tile(s["projects"], "projects")}{tile(_tok(s["sent"]), "tokens sent")}{budget_tile}</div>
+<div class="tiles">{tile(_tok(s["sent"]), "tokens sent")}{tile(_money(s["usd"]), "total cost (estimate)")}{tile(_money(s["month_usd"]), f"this month ({s['month']})")}{tile(s["chats"], "chats")}{tile(s["projects"], "projects")}{budget_tile}</div>
 <p class="muted">Prices: {_e(s["prices_source"])}.{f" {_e(s['prices_stale'])}" if s["prices_stale"] else ""}
 Export to a spreadsheet: <code>sessioncost totals --csv totals.csv</code>.</p>
 <h2>By project</h2><div class="wrap"><table><thead><tr><th>Project</th><th>Team</th><th class="n">Chats</th><th class="n">Tokens sent</th><th class="n">Total cost</th><th class="n">This month ({_e(s["month"])})</th><th>Monthly budget</th></tr></thead>
@@ -795,10 +798,9 @@ Export to a spreadsheet: <code>sessioncost totals --csv totals.csv</code>.</p>
 def render_text(data: dict, html_path: Path | None = None) -> str:
     s = data["summary"]
     lines = [
-        f"SessionCost totals: {_money(s['usd'])} across {s['chats']} chat{'s' if s['chats'] != 1 else ''} "
-        f"in {s['projects']} project{'s' if s['projects'] != 1 else ''} "
-        f"(this month {s['month']}: {_money(s['month_usd'])})",
-        f"Tokens: {_tok(s['sent'])} sent, {_tok(s['output'])} written · Prices: {s['prices_source']}",
+        f"SessionCost totals: {_tok(s['sent'])} tokens sent, {_tok(s['output'])} written across {s['chats']} "
+        f"chat{'s' if s['chats'] != 1 else ''} in {s['projects']} project{'s' if s['projects'] != 1 else ''}",
+        f"Cost: {_money(s['usd'])} estimate (this month {s['month']}: {_money(s['month_usd'])}) · Prices: {s['prices_source']}",
     ]
     if s["prices_stale"]:
         lines.append(f"Note: {s['prices_stale']}")
@@ -878,7 +880,7 @@ def cmd_budget(argv: list[str]) -> int:
             print(f"SessionCost budgets: organisation file not set: {e}")
             return 2
         team_budgets_pointer().parent.mkdir(parents=True, exist_ok=True)
-        team_budgets_pointer().write_text(json.dumps({"file": str(f)}), encoding="utf-8")
+        write_whole(team_budgets_pointer(), json.dumps({"file": str(f)}))
         print(f"SessionCost budgets: using organisation file {f}. Local budgets in {own_budgets_file()} still override it.")
         return 0
 
@@ -936,7 +938,7 @@ def cmd_budget(argv: list[str]) -> int:
     projects[a.project] = entry
     data["projects"] = projects
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+    write_whole(f, json.dumps(data, indent=1) + "\n")
     team_note = f" (team: {entry['team']})" if entry.get("team") else ""
     print(f"SessionCost budgets: set {a.project} monthly budget to {_money(usd)}{team_note} in {f}.")
     return 0
@@ -971,16 +973,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = ap.parse_args(argv)
     except SystemExit as e:
-        return int(e.code or 2)
+        return int(e.code or 0)
 
     try:
         budgets_cfg = load_budgets(args.budgets)
         P = load_prices(args.prices, budgets_cfg=budgets_cfg)
         data = collect(prices=P, budgets=budgets_cfg, project=args.project, team=args.team,
                        since=args.since, days=args.days)
+    except OverflowError:
+        print("sessioncost totals: --days is too large", file=sys.stderr)
+        return 2
     except ValueError as e:
         print(f"sessioncost totals: {e}", file=sys.stderr)
         return 2
+    if not data["chats"] and (msg := no_such_project(args.project)):
+        print(f"sessioncost totals: {msg}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps(data, indent=1, ensure_ascii=False))
@@ -993,7 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             out = Path(args.csv).expanduser()
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(csv_text, encoding="utf-8-sig")
+            write_whole(out, csv_text, encoding="utf-8-sig")
             print(f"SessionCost totals CSV: {out.as_posix()} ({len(data['chats'])} chats)")
         return 0
 
@@ -1001,7 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.html is not None:
         html_out = (home() / "reports" / "totals.html") if args.html == "default" else Path(args.html).expanduser()
         html_out.parent.mkdir(parents=True, exist_ok=True)
-        html_out.write_text(render_html(data), encoding="utf-8", errors="replace")
+        write_whole(html_out, render_html(data), errors="replace")
         print(f"SessionCost totals report: {html_out.as_posix()}")
         if args.open:
             from .opener import open_report
@@ -1012,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             html_out = home() / "reports" / "totals.html"
             html_out.parent.mkdir(parents=True, exist_ok=True)
-            html_out.write_text(render_html(data), encoding="utf-8", errors="replace")
+            write_whole(html_out, render_html(data), errors="replace")
         except OSError:
             html_out = None
     print(render_text(data, html_path=html_out))

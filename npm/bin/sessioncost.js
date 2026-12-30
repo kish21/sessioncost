@@ -4,8 +4,8 @@
 // The first run makes a private Python environment in ~/.sessioncost/npm/venv and installs this exact version of
 // SessionCost there (from PyPI; from the folder around this one when it sits in a SessionCost source tree, as in a
 // test build). Later runs only start it. With uv on the PATH, uv makes the environment and fetches Python itself
-// when none is installed; without it, a Python 3.10 or newer on the PATH is used; with neither, uv is installed
-// first (its own installer from astral.sh). The environment stays: `setup` and
+// when none is installed; without it, a Python 3.10 or newer on the PATH is used; with neither, it says what to
+// install and stops (it never downloads an installer and runs it). The environment stays: `setup` and
 // the guard write the path of the Python they run with into each agent's settings.
 // Nothing here reads or sends your sessions; the install only fetches SessionCost itself.
 "use strict";
@@ -19,6 +19,9 @@ const VERSION = require("../package.json").version;
 const WINDOWS = process.platform === "win32";
 const PROBE_MS = 20000;        // starting a Python (Windows Store Python takes ~2 s)
 const INSTALL_MS = 600000;     // making the environment and installing
+// Starts SessionCost without looking in the current folder, as `-m sessioncost` does: a project with its own sessioncost
+// folder or token.py would supply the code. The same line is in the editor extension (editor/src/core/run.ts).
+const START = "import sys;sys.path=[p for p in sys.path if p];from sessioncost.cli import main;sys.exit(main())";
 
 function home(env = process.env) {
   return env.SESSIONCOST_NPM_HOME || path.join(os.homedir(), ".sessioncost", "npm");
@@ -45,8 +48,10 @@ function run(cmd, args, timeout, quiet = true) {
 }
 
 function onPath(name, env = process.env) {
-  const exts = WINDOWS ? [".exe", ".cmd", ".bat", ""] : [""];
-  for (const dir of (env.PATH || env.Path || "").split(path.delimiter)) {
+  // Windows: only a real program. Node refuses to start a .cmd or .bat without a shell, so one found first hid the next
+  const exts = WINDOWS ? [".exe"] : [""];
+  for (const entry of (env.PATH || env.Path || "").split(path.delimiter)) {
+    const dir = WINDOWS ? entry.trim().replace(/^"|"$/g, "") : entry; // Windows accepts "C:\Program Files\X" in quotes
     for (const ext of exts) {
       const f = path.join(dir, name + ext);
       if (!dir) continue;
@@ -58,6 +63,16 @@ function onPath(name, env = process.env) {
     }
   }
   return null;
+}
+
+// Offline mode: SESSIONCOST_OFFLINE when it is set, else what `sessioncost setup --offline` saved.
+function offline(env = process.env, homedir = os.homedir()) {
+  const said = (env.SESSIONCOST_OFFLINE || "").trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(said)) return true;
+  if (["0", "false", "no", "off"].includes(said)) return false;
+  return [env.SESSIONCOST_GUARD_DIR, path.join(homedir, ".sessioncost", "guard")].filter(Boolean).some((d) => {
+    try { return JSON.parse(fs.readFileSync(path.join(d, "config.json"), "utf8").replace(/^\uFEFF/, "")).offline === true; } catch (e) { return false; }
+  });
 }
 
 // A Python 3.10 or newer on the PATH: [command, ...its first arguments], or null.
@@ -72,20 +87,15 @@ function findPython(which = onPath, runner = run) {
   return null;
 }
 
-// Neither uv nor Python here: run uv's own installer (as install.ps1 / install.sh do) and return the uv it put in
-// place, or null. uv then fetches Python by itself, so a computer with only Node.js works.
-function fetchUv(runner = run, env = process.env, exists = (f) => fs.existsSync(f), homedir = os.homedir()) {
-  const cmd = WINDOWS
-    ? ["powershell", ["-NoProfile", "-ExecutionPolicy", "ByPass", "-Command", "irm https://astral.sh/uv/install.ps1 | iex"]]
-    : ["sh", ["-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"]];
-  const r = runner(cmd[0], cmd[1], INSTALL_MS);
-  if (!r.ok) return null;
-  const name = WINDOWS ? "uv.exe" : "uv";
-  const dirs = [env.UV_INSTALL_DIR, env.XDG_BIN_HOME, path.join(homedir, ".local", "bin")].filter(Boolean);
-  for (const d of dirs) {
-    if (exists(path.join(d, name))) return path.join(d, name);
-  }
-  return null;
+// Neither uv nor Python here: what the user can install. Nothing is fetched for them.
+function howToInstall(platform = process.platform) {
+  const uv = { win32: "winget install --id astral-sh.uv -e", darwin: "brew install uv" }[platform] ||
+    "https://docs.astral.sh/uv/getting-started/installation/";
+  const python = { win32: "winget install --id Python.Python.3.12 -e", darwin: "brew install python@3.12" }[platform] ||
+    "your system's python3 package (with python3-venv)";
+  return "SessionCost runs on Python, and this computer has neither uv nor Python 3.10 or newer. Install one of them, open a " +
+    `new terminal, then run npx sessioncost again:\n  uv (fetches Python by itself): ${uv}\n  Python: ${python}\n` +
+    "  or download Python: https://www.python.org/downloads/";
 }
 
 // The steps that make the environment and install SessionCost into it: [[command, args], ...], or null.
@@ -93,8 +103,9 @@ function installSteps(venv, what, which = onPath, runner = run) {
   const py = venvPython(venv);
   const uv = which("uv");
   if (uv) {
+    // copies, not links to uv's cache: linked files keep the cache's permissions, and Codex's sandbox on Windows cannot read them
     return [[uv, ["venv", "--quiet", "--python", ">=3.10", venv]],
-            [uv, ["pip", "install", "--quiet", "--python", py, "--reinstall-package", "sessioncost", what]]];
+            [uv, ["pip", "install", "--quiet", "--link-mode=copy", "--python", py, "--reinstall-package", "sessioncost", what]]];
   }
   const python = findPython(which, runner);
   if (!python) return null;
@@ -121,9 +132,11 @@ function installed(env = process.env, here = __dirname) {
 
 // Runs the install steps (installSteps); true when this version is in place. An older version already there is
 // upgraded in place: its environment is never deleted, because `setup` wrote its Python into every agent's guard
-// hooks (deleting it first left the guard off while installing, and for good when the install failed).
-function install(w, steps, runner = run) {
-  const older = fs.existsSync(w.py);
+// hooks (deleting it first left the guard off while installing, and for good when the install failed). One whose
+// Python no longer starts (the Python it was made from was removed: "did not find executable") is made again at the
+// same place, so those hooks work again.
+function install(w, steps, runner = run, works = (py) => run(py, ["-c", "pass"], PROBE_MS).ok) {
+  const older = fs.existsSync(w.py) && works(w.py);
   if (!older) {
     fs.rmSync(w.venv, { recursive: true, force: true });       // a half-made one from an earlier failed try
     fs.mkdirSync(w.dir, { recursive: true });
@@ -145,23 +158,21 @@ function install(w, steps, runner = run) {
 function main(argv = process.argv.slice(2), env = process.env) {
   const w = where(env);
   const { venv, what, py } = w;
-  if (!installed(env)) {
-    let steps = installSteps(venv, what);
+  if (!installed(env) && offline(env)) {                         // nothing is fetched; an older version already here still works
+    const older = fs.existsSync(py) && run(py, ["-c", "import sessioncost"], PROBE_MS).ok;
+    console.error(`SessionCost ${VERSION} is not installed here, and offline mode is on, so nothing was downloaded. ` +
+                  (older ? "The version you have is used." : "Go online once: set SESSIONCOST_OFFLINE=0, then run npx sessioncost again."));
+    if (!older) return 1;
+  } else if (!installed(env)) {
+    const steps = installSteps(venv, what, (n) => onPath(n, env));
     if (!steps) {
-      console.error("SessionCost runs on Python, and this computer has neither Python nor uv: installing uv " +
-                    "(https://docs.astral.sh/uv/), which fetches Python by itself …");
-      const uv = fetchUv();
-      if (uv) steps = installSteps(venv, what, (n) => (n === "uv" ? uv : null));
-    }
-    if (!steps) {
-      console.error("uv could not be installed. Install uv (https://docs.astral.sh/uv/getting-started/installation/) " +
-                    "or Python 3.10 or newer (https://www.python.org/downloads/), then run npx sessioncost again.");
+      console.error(howToInstall());
       return 1;
     }
     console.error(`SessionCost ${VERSION}: installing once into ${venv} …`);
     if (!install(w, steps)) return 1;
   }
-  const r = spawnSync(py, ["-m", "sessioncost", ...argv], { stdio: "inherit" });
+  const r = spawnSync(py, ["-c", START, ...argv], { stdio: "inherit" });
   if (r.error) {
     console.error(`SessionCost could not start: ${r.error.message}`);
     return 1;
@@ -169,6 +180,6 @@ function main(argv = process.argv.slice(2), env = process.env) {
   return r.status === null ? 1 : r.status;
 }
 
-module.exports = { spec, findPython, fetchUv, installSteps, install, venvPython, home, where, installed, main, VERSION };
+module.exports = { spec, offline, onPath, findPython, howToInstall, installSteps, install, venvPython, home, where, installed, main, VERSION };
 
 if (require.main === module) process.exitCode = main();

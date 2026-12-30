@@ -8,7 +8,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .. import prices as pricemod
 from ..model import Call, Fix, Helper, Session
 from .common import turns_where
 from .model_choice import _cheaper_peer
@@ -53,9 +52,7 @@ def peer_saving(calls: list[Call], pr) -> tuple[float, str]:
         peer = _cheaper_peer(c.model)
         if not peer:
             continue
-        rates, _, _ = pricemod.rates(peer, pr.prices)
-        rates = pricemod.for_prompt(rates, c.usage.context)
-        diff += max(0.0, pr.total(c) - sum(pricemod.cost(c.usage, rates).values()))
+        diff += max(0.0, pr.total(c) - pr.total_on(c, peer))
         peer_name = peer_name or peer
     return diff, peer_name
 

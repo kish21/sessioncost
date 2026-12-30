@@ -1,6 +1,6 @@
 ---
 name: sessioncost
-description: '(SessionCost 1.2.11) Show where THIS session''s tokens went, the heaviest turn, and fix token waste. Use when the user asks where tokens went, what this chat cost, runs /sessioncost (fix|week|insights|totals), or says: "show my report", "how was my week?", "show my insights", "compare my agents", "show my totals", "fix my token waste", "fix it", "write a handover", "continue from handover", "undo the fix", "turn token tips on/off", "warn me at 150k tokens", "set my budget to $5", "show my prices", "use batch/bedrock/vertex pricing", "update the prices", "set up MCP", "sessioncost status", "uninstall sessioncost", "which version do I have", "show me the SessionCost help", "what can SessionCost do", or asks how to use SessionCost.'
+description: '(SessionCost 1.2.12) See where this chat''s tokens went and fix the waste, in plain words. Use for any question about tokens or what a chat cost, /sessioncost (fix|week|insights|totals), or: "show my report", "fix it", "fix my token waste", "add all the rules", "do I need all of these rules?", "undo the fix", "write a handover", "continue from handover", "turn token tips on/off", "warn me at 150k tokens", "how was my week?", "show my insights", "compare my agents", "show my totals", or anything else about SessionCost (budget, prices, MCP, status, version, help, uninstall).'
 ---
 
 # SessionCost: where did this session's tokens go?
@@ -30,11 +30,14 @@ it, fetches SessionCost's price list).
    Run each command once. It finishes in seconds but can take up to a minute: if it is still running, wait for it and
    read its output; never start it again, and never run it a second time to check. If it says SessionCost needs
    Python, or that it could not write to its folder (`~/.sessioncost`), your sandbox stopped it: ask the user once
-   for permission and run the same command again with it. If it fails again, show the user the lines it printed and
-   stop. Do not try other ways or other folders.
+   for permission and run the same command again with it. If it fails again, or it lists what the user can install,
+   show the user the lines it printed and stop. Do not try other ways or other folders.
 
-2. It prints a short "What SessionCost is doing:" block, then `Report: <path>`. Reply with only: that block exactly as
-   printed, in a code block; then "The full report: <path>" (the path as a clickable link, on its own
+   Only `week`, `insights` and `totals` can take minutes the first time (they read every chat). Give them the longest
+   time limit you have. If one was stopped, run it again: it goes on from where it was.
+
+2. It prints a short "What SessionCost is doing:" block, a `Top fix:` line, then `Report: <path>`. Reply with only: that
+   block and the `Top fix:` line exactly as printed, in a code block; then "The full report: <path>" (the path as a clickable link, on its own
    line), then "(if it did not open by itself, click the path)". Add no other summary: the report has every number, and
    text in this chat is re-sent with every later message. Do not say it is open (some agents, Cursor for example,
    cannot open a browser) and do not offer to open it. Only if the user says it did not open, open the file with the
@@ -62,12 +65,24 @@ how to do one of these, give the words to say first and the command in brackets.
   files changed, tests run, what is next, and the "Other token waste" section it asks for (run the `fix learn` line
   it gives for each new one). Show it in your reply, then tell the user to start a new chat and say "continue from
   handover" there.
+- "add all the rules" (or "/sessioncost fix rules"): run `<run> fix rules --preview --agent <agent>` (`claude-code`,
+  `codex`, `cursor`, `antigravity` or `copilot`: the one you are), show its output as printed, then end with: Say
+  "yes, add the rules". Only after they say so, run the same command with `-y` in place of `--preview`
+  and show what it prints.
+- "do I need all of these rules?": run the same preview and answer in two or three plain sentences: which ones would
+  have helped in their recent chats (the output says so), that the rest are cheap prevention, and your advice for this
+  project. To add only some, use `--only <ids>`; add nothing without their yes.
+- "clean up my rules" (or "/sessioncost fix rules --trim"): run `<run> fix rules --trim --preview`, show its output as
+  printed and, if lines can go, end with: Say "yes, clean them up". Only after they say so, run it with `-y` in place
+  of `--preview`. It touches only SessionCost's own lines that are there twice.
 - "undo the fix" (or "/sessioncost fix --undo"): run `<run> fix --undo` and show
   the lines it prints.
 - "turn token tips on", "... off" or "are token tips on?" (or "/sessioncost fix auto on", "... off" or "... auto"
   alone): run `<run> fix auto on`,
   `... fix auto off` or `... fix auto` and show the line it prints. While it is on, a SessionCost to-do list can
-  arrive with the user's message: follow the instructions that come with it. Right after turning it on, ask once:
+  arrive with the user's message: follow the instructions that come with it. If a line says hooks were added, tell
+  the user in plain words to restart that agent (in Codex: and to trust SessionCost's hooks once: in the app, Settings > Hooks, then Trust; in a terminal, `/hooks`),
+  because no tip can show before that. Right after turning it on, ask once:
   "A handover is offered when a chat passes 200k tokens. Keep 200k, or another number, like 1m?" If they give a number, run
   `<run> fix long-chat <number>` (for example 1m) and show the line it prints.
 - "warn me at 150k tokens" (or "/sessioncost fix long-chat <number>"): run
@@ -78,15 +93,27 @@ how to do one of these, give the words to say first and the command in brackets.
 - "set my budget to $5", "clear my budget" or "what is my budget?" (or "/sessioncost fix budget 5", "... off" or
   "... budget" alone): run `<run> fix budget 5`, `... fix budget off` or
   `... fix budget` and show the line it prints.
-- "fix it" or "write a handover" after a SessionCost 💡 line: follow the instructions that came with that line.
+- "fix it" after a SessionCost 💡 line: follow the instructions that came with that line.
+- "write a handover", in a chat of any length: run `<run> fix write-handover --agent <agent>` (the one you are, as
+  above) and do what it prints. The file belongs in the project, where it says, never in a temporary folder.
 - When the user says "continue from handover": run `<run> fix --handover`. It prints
-  the handover file's path; read that file and carry on from its "what is next".
+  the handover file's path; read that file and carry on from its "what is next". Older handovers are in
+  NEXT-SESSION-archive.md next to it: read that only if the user asks.
+- "delete old handovers" (or "/sessioncost fix handover-archive --delete"): run `<run> fix handover-archive` and
+  show the line it prints, then ask: "Delete these older handovers? The newest one stays." Only after their yes, run
+  `<run> fix handover-archive --delete` and show what it prints.
 
 ## Weekly summary
 
 - "show my weekly summary", "how was my week?" (or "/sessioncost week"): run `<run> week` and show its printed
   summary as printed, in a code block, plus the report path as a clickable link. Add `--project .`, `--week YYYY-Www`,
   `--days N`, or `--open` when the user asks for this project, a specific week, a custom window, or to open it.
+
+## What a new chat costs before you say a word
+
+- "check my startup tokens", "what does a new chat cost here?" (or "/sessioncost startup"): run
+  `<run> startup --project . --agent claude-code` and show what it prints, as printed, in a code block
+  (`--agent <name>` for another agent).
 
 ## Insights across all sessions and agents
 
@@ -120,8 +147,8 @@ how to do one of these, give the words to say first and the command in brackets.
 - "/sessioncost prices team <file>" or "... team off": run `<run> prices team <file>`
   (or `team off`) and show what it prints.
 - Only when the user asks to update the prices ("update the prices", or "/sessioncost prices update"), run
-  `<run> prices update` and show what it prints. It is the only command that goes
-  online; never run it by yourself.
+  `<run> prices update` and show what it prints. It goes online for the
+  list; never run it by yourself.
 
 ## Old reports, updates
 

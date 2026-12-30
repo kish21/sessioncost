@@ -36,7 +36,7 @@ CHECKS = [
     ("CWE-78", "OS command injection", "runs a shell command built from text that can change",
      "pass the program and its arguments as a list without a shell (shell=False), and never paste input into a command",
      re.compile(r"\bos\.system\(\s*(?:f[\"']|[^)\n]*\+)|\bsubprocess\.\w+\(\s*(?:f[\"']|[^,)\n]*(?:\+|\.format\())"
-                r"[^)\n]*shell\s*=\s*True|\b(?:child_process\.)?execSync?\(\s*`[^`]*\$\{")),
+                r"[^)\n]*shell\s*=\s*True|(?:\bexecSync|\bchild_process\.exec|(?<![.\w])exec)\(\s*`[^`]*\$\{")),
     ("CWE-94", "code injection", "runs text as code",
      "never eval or exec text that comes from a user, a file or the web; parse it (json.loads, int()) instead",
      re.compile(r"\b(?:eval|exec)\(\s*(?:request\b|req\.|input\(|sys\.argv|params\b|process\.argv)")),

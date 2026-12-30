@@ -62,7 +62,7 @@ def ignore_folders(s: Session, pr, home=None) -> Fix | None:
         steps.append(f"Add to {rules_file(s.agent)}: \"{line}\"")
     if s.agent == "claude-code":
         deny = ", ".join(f'"Read(./{f}/**)"' for f in seen)
-        steps.append(f"In .claude/settings.json add {deny} to \"permissions\" → \"deny\" (this blocks Claude Code's "
+        steps.append(f"In .claude/settings.local.json add {deny} to \"permissions\" → \"deny\" (this blocks Claude Code's "
                      "file tools there; the rule line covers shell searches).")
     if s.agent.startswith("copilot"):
         steps.append("On Copilot Business or Enterprise, an admin can also exclude these paths (content exclusion).")
@@ -74,7 +74,7 @@ def ignore_folders(s: Session, pr, home=None) -> Fix | None:
              f"back stayed in the chat and was sent again with every later message (an estimate: about "
              f"{round(CUT * 100)}% of it was not needed)."),
         saving_usd=led.usd, saving_tokens=led.tokens, claims=led.claims, where=turns_where(sorted(turns)),
-        turns=sorted(turns), items=items[:6], per_turn=led.per_turn(), calls=hit,
+        turns=sorted(turns), items=items[:6], per_turn=led.per_turn(), calls=hit, targets=seen,
         how="Best practice: the agent never reads installed or generated folders. " + numbered,
         ask=f"Keep yourself out of {', '.join(seen)}: {numbered} Propose the exact changes and wait for my yes.",
     )
